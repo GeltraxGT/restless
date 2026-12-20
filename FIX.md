@@ -17,17 +17,17 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 | 4 | `authorize` never re-checked (#40.4) | security | decide + todo |
 | 5 | Handler error messages leak to clients (#40.9) | security | todo |
 | 6 | App not told when its session is new | reliability | todo |
-| 7 | Client advances `lastSeq` past dropped diffs (#40.6) | correctness | todo |
+| 7 | Client advances `lastSeq` past dropped diffs (#40.6) | correctness | **PR #49** |
 | 8 | Outbox flushes before replay is applied (#40.3) | correctness | decide + todo |
-| 9 | `bootSeq` catchup diff jumps the batch queue (#40.2) | correctness | todo |
-| 10 | `Infinity` serialises as `null` in capabilities (#40.1) | bug | todo |
-| 11 | Bootstrap duplicate ids / error without id (#40.8) | bug | todo |
-| 12 | Piggyback flag ignored (#40.5) | spec | decide |
+| 9 | `bootSeq` catchup diff jumps the batch queue (#40.2) | correctness | **PR #49** |
+| 10 | `Infinity` serialises as `null` in capabilities (#40.1) | bug | **PR #49** |
+| 11 | Bootstrap duplicate ids / error without id (#40.8) | bug | **PR #49** |
+| 12 | Piggyback flag ignored (#40.5) | spec | **PR #49** (blessed) |
 | 13 | Outbox replays every stale action (no "latest wins") | network UX | todo |
 | 14 | Reconnect backoff has no jitter; ignores `online` | network UX | todo |
 | 15 | Sync compression blocks the event loop | scale | todo |
 | 16 | Live query recomputed per subscriber | scale | todo |
-| 17 | `welcome.rev` comment wrong (#40.10) | docs | todo |
+| 17 | `welcome.rev` comment wrong (#40.10) | docs | **PR #49** |
 | 18 | Not published to npm (#29) | release | owner step |
 
 **Merge order:** #44 → #46 → the rest. PR #45 (hide docs) removes SPEC.md, which
