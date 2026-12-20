@@ -338,6 +338,15 @@ export interface HelloFrame {
    * (which ignore the token) still resume via `sessionId`.
    */
   resumeToken?: string;
+  /**
+   * Stable client identity (FIX.md items 6/8): generated once by
+   * the client and kept in its storage adapter, so it survives
+   * restarts. Sent on every hello. The server uses it as the
+   * idempotency scope for anonymous actions (no user id) so a
+   * queued action is not re-run after a session reset; it is
+   * never an authentication credential.
+   */
+  clientId?: string;
   /** Subscriptions to establish during hello; snapshots ride welcome. */
   subscriptions?: PiggybackSubscription[];
   capabilities?: ClientCapabilities;
@@ -379,6 +388,17 @@ export interface WelcomeFrame {
   /** Present only when the hello negotiated capabilities/piggyback. */
   resumeToken?: string;
   capabilities?: NegotiatedCapabilities;
+  /**
+   * Additive (FIX.md item 8): present only on a resumed welcome.
+   * The highest `seq` the server will replay for this resume
+   * (the highest seq among the frames it actually sends after
+   * this welcome; the client's own `lastSeq` when there is
+   * nothing to replay). The client resolves `connect()` and
+   * flushes its outbox only after applying frames up to this
+   * seq — or immediately when the field is absent (old servers).
+   * Never larger than `welcome.seq`.
+   */
+  replayUntilSeq?: number;
   /**
    * Snapshots for piggybacked subscriptions, in the first server
    * frame. Each carries its own `seq` (<= welcome.seq) and is also
@@ -574,6 +594,7 @@ export function parseClientFrame(raw: unknown): ClientFrame {
       if (r.sessionId !== undefined && typeof r.sessionId !== "string") bad("hello.sessionId must be a string");
       if (r.lastSeq !== undefined && typeof r.lastSeq !== "number") bad("hello.lastSeq must be a number");
       if (r.resumeToken !== undefined && typeof r.resumeToken !== "string") bad("hello.resumeToken must be a string");
+      if (r.clientId !== undefined && typeof r.clientId !== "string") bad("hello.clientId must be a string");
       if (r.subscriptions !== undefined) {
         if (!Array.isArray(r.subscriptions)) bad("hello.subscriptions must be an array");
         for (const sub of r.subscriptions as unknown[]) {
@@ -637,6 +658,9 @@ export function parseServerFrame(raw: unknown): ServerFrame {
         bad("welcome needs sessionId, seq, resumed");
       }
       if (r.resumeToken !== undefined && typeof r.resumeToken !== "string") bad("welcome.resumeToken must be a string");
+      if (r.replayUntilSeq !== undefined && (typeof r.replayUntilSeq !== "number" || !Number.isInteger(r.replayUntilSeq) || r.replayUntilSeq < 0)) {
+        bad("welcome.replayUntilSeq must be a non-negative integer");
+      }
       if (r.rev !== undefined && typeof r.rev !== "number") bad("welcome.rev must be a number");
       if (r.capabilities !== undefined && !isRecord(r.capabilities)) bad("welcome.capabilities must be an object");
       if (r.snapshots !== undefined) {

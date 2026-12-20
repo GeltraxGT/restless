@@ -60,6 +60,12 @@ export interface StoredSession {
   resumeToken?: string;
   /** Whatever `auth` returned. Must be JSON-serialisable to share. */
   user: unknown;
+  /**
+   * Stable client identity from `hello.clientId` (FIX.md item 6),
+   * when the client sent one. Scopes anonymous idempotency across
+   * sessions; optional for records written before it existed.
+   */
+  clientId?: string;
   /** Last seq issued on this session. */
   seq: number;
   /** Replay ring buffer (data frames with seq, oldest first). */

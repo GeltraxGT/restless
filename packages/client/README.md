@@ -46,7 +46,12 @@ await client.doIt("toggleTask", { id: task.id }); // alias for call()
   If the server can't resume, subscriptions re-create and fresh
   snapshots replace replicas. Auth/version errors are fatal
   (no retry loop). `disconnect()` drops the socket but keeps state +
-  auto-reconnect; `close()` is final and rejects pending calls.
+  auto-reconnect; `close()` is final and rejects pending calls. On a
+  resumed welcome the client waits until replayed frames reach
+  `welcome.replayUntilSeq` before resolving `connect()` and flushing
+  the outbox; a fresh session after a previous one fires
+  `onSessionReset` first, and a `forbidden` error for a subscription
+  clears its replica.
 - **Outbox "latest wins"** — `call(name, args, { coalesceKey })`:
   while a keyed call sits unsent in the outbox, a newer call with
   the same key replaces its args and idempotency key in place and
@@ -58,9 +63,14 @@ await client.doIt("toggleTask", { id: task.id }); // alias for call()
   server state emitted (no double-apply), on error it rolls back.
   Limit: while an optimistic action is in flight, other updates to
   that one subscription are held until it settles.
-- `onStatus("connected"|"disconnected")`, `onError(err, frame)` for
+- `onStatus("connecting"|"connected"|"resumed"|"reset"|"disconnected")`,
+  `onSessionReset({ previousSessionId, newSessionId })` on a fresh
+  session after a previous one (awaited up to 10 s before the
+  outbox flushes; `call(..., { bypassOutbox: true })` inside it
+  sends immediately), `onError(err, frame)` for
   errors not tied to a call (e.g. forbidden subscription),
-  `client.connected`, `client.outboxSize`, `client.ping()`.
+  `client.connected`, `client.outboxSize`, `client.clientId`,
+  `client.ping()`.
 
 React (optional peer, not required by the core client):
 

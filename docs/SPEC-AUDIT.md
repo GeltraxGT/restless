@@ -19,8 +19,15 @@ every fix below documents what the code already does.
    condition (`oldestBufferedSeq - 1 <= lastSeq <= sessionSeq`,
    `lastSeq` required), fresh-session fallbacks, surviving
    subscriptions not listed in the piggyback, 4409 takeover,
-   auth re-running on resume, and `authorize` *not* re-running
-   on resume/recomputation.
+   auth re-running on resume, and `authorize` re-running on resume
+   (FIX.md item 4: per surviving subscription, with a `forbidden`
+   error and removal on failure; `revoke()`; opt-in
+   `authorizeEvery: "publish"` — the default publish path still
+   never re-runs it), plus `welcome.replayUntilSeq` (FIX.md item
+   8: the highest seq actually replayed, which the reference
+   client waits for before resolving `connect()` and flushing its
+   outbox) and the rule that a resumed welcome does not advance
+   `lastSeq` to `welcome.seq`.
 2. **`seq` mechanics.** Fresh `welcome.seq` is 0; welcome/batch/
    compressed copy an inner seq and consume none; error/pong
    consume none; delivered seqs are strictly increasing but not
@@ -190,12 +197,31 @@ every fix below documents what the code already does.
    diffs, and `connect()` resolution does not mean "caught up".
    Documented in SPEC; worth an explicit decision on whether
    that's the intended contract.
+   **Decided and fixed (FIX.md item 8, option (b)):** the server
+   sends `replayUntilSeq` on resumed welcomes (highest seq
+   actually replayed; the client's own `lastSeq` when there is
+   nothing to replay) and the reference client resolves
+   `connect()` and flushes the outbox only after applying frames
+   up to that seq — immediately when the field is absent (old
+   servers). A resumed welcome also no longer advances `lastSeq`
+   to `welcome.seq`. Conformance vector
+   `resume-replay-until-seq` pins it.
 4. **`authorize` is never re-checked** for surviving
    subscriptions (resume, recomputation, publish). Revoked
    access keeps receiving diffs until unsubscribe/disconnect
    past the session TTL. Documented; may be intended
    (performance), but it is a security-relevant semantic that
    deserves an explicit owner decision.
+   **Decided and fixed (FIX.md item 4):** `authorize` is re-run
+   for every surviving subscription on resume (local or from
+   stores), failures send error `forbidden` with the
+   subscription id and remove the subscription; `server.revoke
+   (userId | predicate)` re-checks matching live subscriptions
+   right away (disconnected sessions are marked and reported on
+   resume); opt-in `authorizeEvery: "publish"` re-runs it on
+   every publish pass. The default publish path deliberately
+   does **not** re-check (too expensive). The reference client
+   clears the replica on a `forbidden` subscription error.
 5. **Piggyback capability flag is advisory only** — the server
    establishes `hello.subscriptions` even when
    `capabilities.piggyback` is false/absent. Documented as-is;

@@ -312,13 +312,13 @@ test("offline outbox: queued while disconnected, persisted, flushed on reconnect
     c.disconnect();
     const pending = c.call<Task>("createTask", { title: "offline" });
     assert.strictEqual(c.outboxSize, 1);
-    assert.ok(storage.map.size > 0, "outbox persisted to storage");
+    assert.ok(storage.map.get("restless.outbox"), "outbox persisted to storage");
     assert.strictEqual(state.tasks.length, 0);
 
     const created = await pending; // resolves after auto-reconnect + flush + ack
     assert.strictEqual(created.title, "offline");
     assert.strictEqual(c.outboxSize, 0);
-    assert.strictEqual(storage.map.size, 0, "persisted outbox cleared after ack");
+    assert.strictEqual(storage.map.get("restless.outbox"), undefined, "persisted outbox cleared after ack");
     await waitFor(() => (sub.get()?.length ?? 0) === 1, "replica updated");
   } finally {
     c.close();
@@ -577,7 +577,7 @@ test("outbox coalesce: 40 offline keyed calls send 1 frame, older promises rejec
     assert.strictEqual(state.tasks.length, 1);
     assert.strictEqual(state.tasks[0].title, "move-39");
     assert.strictEqual(c.outboxSize, 0);
-    assert.strictEqual(storage.map.size, 0, "persisted outbox cleared after ack");
+    assert.strictEqual(storage.map.get("restless.outbox"), undefined, "persisted outbox cleared after ack");
   } finally {
     c.close();
     await server.close();

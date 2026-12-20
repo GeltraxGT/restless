@@ -108,7 +108,7 @@ interface Board { tasks: Task[]; count: number; open: number }
 
 const client = new RestlessClient('ws://127.0.0.1:4731/restless', {
   token: 'demo',                       // sent in hello; auth() decides
-  onStatus: (s) => console.log(s),     // 'connected' | 'disconnected'
+  onStatus: (s) => console.log(s),     // 'connecting' | 'connected' | 'resumed' | 'reset' | 'disconnected'
   onError: (err) => console.error(err.code, err.message),
 });
 
