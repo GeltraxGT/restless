@@ -23,8 +23,8 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 | 10 | `Infinity` serialises as `null` in capabilities (#40.1) | bug | todo |
 | 11 | Bootstrap duplicate ids / error without id (#40.8) | bug | todo |
 | 12 | Piggyback flag ignored (#40.5) | spec | decide |
-| 13 | Outbox replays every stale action (no "latest wins") | network UX | **done in `fix/outbox-coalesce-jitter`** (PR #TBD) |
-| 14 | Reconnect backoff has no jitter; ignores `online` | network UX | **done in `fix/outbox-coalesce-jitter`** (PR #TBD) |
+| 13 | Outbox replays every stale action (no "latest wins") | network UX | **done — PR #50** |
+| 14 | Reconnect backoff has no jitter; ignores `online` | network UX | **done — PR #50** |
 | 15 | Sync compression blocks the event loop | scale | todo |
 | 16 | Live query recomputed per subscriber | scale | todo |
 | 17 | `welcome.rev` comment wrong (#40.10) | docs | todo |
