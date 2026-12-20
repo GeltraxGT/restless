@@ -2,6 +2,7 @@
   "description": "Language-neutral conformance vectors for the Restless wire protocol (SPEC.md). Each vector is a script of raw WebSocket steps against the reference fixture documented in conformance/README.md. The client side is raw frames only \u2014 no Restless client library is involved, so any implementation of SPEC.md can be checked by replaying these vectors against a server that provides the fixture.",
   "fixture": {
     "actions": {
+      "boom": "always throws a plain Error (wire sees internal / 'internal error' + errorId)",
       "fail": "always throws a conflict error with message \"fixture failure\"",
       "increment": "args { by?: number } (default 1): count += by, appends \"item-<count>\" to items, returns { count }"
     },
@@ -17,7 +18,9 @@
       }
     },
     "live": {
+      "boomQuery": "always throws a plain Error (wire sees internal / 'internal error' + errorId)",
       "counter": "returns { count: <number>, items: [<string>...] }, initially { count: 0, items: [] }",
+      "guarded": "returns { value: 42 }; authorize always throws a plain Error (wire sees forbidden / 'not allowed' + errorId)",
       "secret": "returns { value: 42 }; authorize: role must be admin, else error forbidden",
       "whoami": "returns { user: <authenticated user id> }"
     },
@@ -1598,6 +1601,511 @@
         }
       ],
       "title": "After unsubscribe, mutations produce no diff on that connection"
+    },
+    {
+      "id": "hello-timeout",
+      "serverOptions": {
+        "helloTimeoutMs": 200
+      },
+      "spec": "SPEC.md: Connection state machine, Close codes (4408)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "sleepMs": 500
+        },
+        {
+          "expectClose": {
+            "code": 4408,
+            "conn": "c1"
+          }
+        }
+      ],
+      "title": "A socket that sends no hello is closed with 4408"
+    },
+    {
+      "id": "action-rate-limited",
+      "serverOptions": {
+        "rateLimit": {
+          "actionsPerSec": 1,
+          "burst": 2
+        }
+      },
+      "spec": "SPEC.md: Error codes (rate_limited), Limits and defaults (rateLimit)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "a1-key",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a2",
+              "idempotencyKey": "a2-key",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a3",
+              "idempotencyKey": "a3-key",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a4",
+              "idempotencyKey": "a4-key",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a5",
+              "idempotencyKey": "a5-key",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a6",
+              "idempotencyKey": "a6-key",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "id": "a1",
+              "result": {
+                "count": 1
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "id": "a2",
+              "result": {
+                "count": 2
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "id": "a3",
+              "result": {
+                "count": 3
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "id": "a4",
+              "result": {
+                "count": 4
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "rate_limited",
+              "id": "a5",
+              "type": "error"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "rate_limited",
+              "id": "a6",
+              "type": "error"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "t": 99,
+              "type": "ping"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "t": 99,
+              "type": "pong"
+            }
+          }
+        }
+      ],
+      "title": "Over the per-session action rate limit: acks for the first burst, then rate_limited errors with the action ids, socket stays open"
+    },
+    {
+      "id": "frame-too-big",
+      "serverOptions": {
+        "maxFrameBytes": 1024
+      },
+      "spec": "SPEC.md: Close codes (1009), Limits and defaults (maxFrameBytes)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {
+                "pad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+              },
+              "id": "a1",
+              "idempotencyKey": "a1-key",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expectClose": {
+            "code": 1009,
+            "conn": "c1"
+          }
+        }
+      ],
+      "title": "An inbound frame over maxFrameBytes closes the socket with 1009"
+    },
+    {
+      "id": "subscribe-too-many",
+      "serverOptions": {
+        "maxSubscriptionsPerSession": 1
+      },
+      "spec": "SPEC.md: Error codes (bad_request), Limits and defaults (maxSubscriptionsPerSession)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "count": 0,
+                "items": []
+              },
+              "id": "s1",
+              "type": "snapshot"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s2",
+              "query": "whoami",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "bad_request",
+              "id": "s2",
+              "message": "too many subscriptions",
+              "type": "error"
+            }
+          }
+        }
+      ],
+      "title": "A subscribe over the per-session cap errors bad_request with the subscription id"
+    },
+    {
+      "id": "action-internal-error-genericised",
+      "spec": "SPEC.md: Error codes (internal)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "a1-key",
+              "name": "boom",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "internal",
+              "errorId": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "id": "a1",
+              "message": "internal error",
+              "type": "error"
+            }
+          }
+        }
+      ],
+      "title": "A plain-Error action throw reaches the wire only as internal / 'internal error' with an errorId"
+    },
+    {
+      "id": "subscribe-authorize-throw-genericised",
+      "spec": "SPEC.md: Error codes (forbidden)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "guarded",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "forbidden",
+              "errorId": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "id": "s1",
+              "message": "not allowed",
+              "type": "error"
+            }
+          }
+        }
+      ],
+      "title": "A plain-Error authorize throw reaches the wire only as forbidden / 'not allowed' with an errorId"
+    },
+    {
+      "id": "subscribe-query-throw-genericised",
+      "spec": "SPEC.md: Error codes (internal)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "boomQuery",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "code": "internal",
+              "errorId": {
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "id": "s1",
+              "message": "internal error",
+              "type": "error"
+            }
+          }
+        }
+      ],
+      "title": "A plain-Error live-query throw reaches the wire only as internal / 'internal error' with an errorId"
     }
   ]
 }
