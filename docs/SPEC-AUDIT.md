@@ -188,9 +188,10 @@ every fix below documents what the code already does.
    recover via resume (the gap is recorded as applied); only a
    fresh subscribe heals it. The applyPatch-failure path does
    re-subscribe; the no-server-data path does not.
-7. **No hello timeout, heartbeat, or max frame size** in the
-   reference server (`ws` defaults only) — a slow-loris /
-   oversized-frame exposure worth a deliberate limit.
+7. **No hello timeout or max frame size** in the reference server
+   (`ws` defaults only) — a slow-loris / oversized-frame exposure
+   worth a deliberate limit. (Heartbeat: fixed, see SPEC.md
+   "Liveness".)
 8. **Bootstrap duplicate subscription ids** each produce a
    snapshot (piggyback dedupes last-wins); a malformed
    bootstrap entry's error has no `id`, so clients cannot

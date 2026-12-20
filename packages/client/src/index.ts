@@ -166,6 +166,15 @@ export interface RestlessClientOptions {
   onError?: (error: RestlessError, frame: ErrorFrame) => void;
   /** Called on connect/disconnect transitions (after welcome / on socket close). */
   onStatus?: (status: "connected" | "disconnected") => void;
+  /**
+   * Dead-link detection. Any frame from the server proves the link is
+   * alive; after `heartbeatMs` of silence the client sends a `ping`
+   * frame, and after `heartbeatTimeoutMs` of silence it drops the
+   * socket and reconnects/resumes (pending actions stay in the outbox).
+   * Defaults 15000 / 2x heartbeatMs. heartbeatMs 0 = off.
+   */
+  heartbeatMs?: number;
+  heartbeatTimeoutMs?: number;
 }
 
 export interface OptimisticOptions<T = never> {
@@ -276,6 +285,12 @@ export class RestlessClient {
 
   private sessionId: string | null = null;
   private resumeToken: string | null = null;
+  private readonly heartbeatMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastReceivedAt = 0;
+  private lastPingAt = 0;
+  private wakeListener: (() => void) | null = null;
   private negotiated: NegotiatedCapabilities | null = null;
   private lastSeq = 0;
   /** Serialises inbound frames (compressed frames inflate async). */
@@ -302,6 +317,22 @@ export class RestlessClient {
           : options.reconnect;
     this.onError = options.onError;
     this.onStatus = options.onStatus;
+    this.heartbeatMs = options.heartbeatMs ?? 15_000;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? this.heartbeatMs * 2;
+    // Browsers: throttled background timers can't be trusted, so check
+    // the link as soon as the tab is visible again or the network is back.
+    const g = globalThis as unknown as {
+      addEventListener?: (t: string, f: () => void) => void;
+      document?: { visibilityState?: string };
+    };
+    if (this.heartbeatMs > 0 && typeof g.addEventListener === "function") {
+      this.wakeListener = () => {
+        if (g.document?.visibilityState === "hidden") return;
+        if (this.connected) this.sendHeartbeatPing();
+      };
+      g.addEventListener("visibilitychange", this.wakeListener);
+      g.addEventListener("online", this.wakeListener);
+    }
     this.piggyback = options.piggyback !== false;
     this.batch = options.batch !== false;
     this.batchWindowMs = options.batchWindowMs;
@@ -365,6 +396,13 @@ export class RestlessClient {
   /** Final close: no reconnect, pending calls reject. Outbox stays persisted. */
   close(): void {
     this.intentionalClose = true;
+    this.stopHeartbeat();
+    if (this.wakeListener) {
+      const g = globalThis as unknown as { removeEventListener?: (t: string, f: () => void) => void };
+      g.removeEventListener?.("visibilitychange", this.wakeListener);
+      g.removeEventListener?.("online", this.wakeListener);
+      this.wakeListener = null;
+    }
     this.bootstrapGeneration++;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -423,6 +461,7 @@ export class RestlessClient {
     }
     this.socket = socket;
     this.welcomed = false;
+    this.startHeartbeat(socket);
 
     socket.addEventListener("open", () => {
       const capabilities: ClientCapabilities = {
@@ -460,6 +499,7 @@ export class RestlessClient {
     });
     socket.addEventListener("message", (event: { data: unknown }) => {
       if (this.socket !== socket) return;
+      this.lastReceivedAt = Date.now();
       const text = String(event.data);
       // Chain frames so an async inflate can never reorder delivery.
       this.frameChain = this.frameChain.then(async () => {
@@ -1193,6 +1233,47 @@ export class RestlessClient {
   }
 
   /* ---------------- misc ---------------- */
+
+  /* ---------------- heartbeat ---------------- */
+
+  private startHeartbeat(socket: WebSocketLike): void {
+    this.stopHeartbeat();
+    if (this.heartbeatMs <= 0) return;
+    this.lastReceivedAt = Date.now();
+    this.lastPingAt = 0;
+    const tick = Math.max(50, Math.min(this.heartbeatMs, this.heartbeatTimeoutMs) / 2);
+    this.heartbeatTimer = setInterval(() => {
+      if (this.socket !== socket) return this.stopHeartbeat();
+      const silent = Date.now() - this.lastReceivedAt;
+      if (silent >= this.heartbeatTimeoutMs) return this.dropDeadSocket(socket);
+      if (silent >= this.heartbeatMs && Date.now() - this.lastPingAt >= this.heartbeatMs) {
+        this.sendHeartbeatPing();
+      }
+    }, tick);
+    (this.heartbeatTimer as { unref?: () => void }).unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+
+  private sendHeartbeatPing(): void {
+    this.lastPingAt = Date.now();
+    this.send({ type: "ping", t: this.lastPingAt });
+  }
+
+  /** The link went silent past the timeout: treat it as closed now. */
+  private dropDeadSocket(socket: WebSocketLike): void {
+    this.stopHeartbeat();
+    this.socket = null; // the late close event (if any) is ignored
+    const s = socket as WebSocketLike & { terminate?: () => void };
+    try {
+      if (typeof s.terminate === "function") s.terminate();
+      else s.close(4000, "heartbeat timeout");
+    } catch { /* ignore */ }
+    this.handleSocketDown(new RestlessError("internal", "heartbeat timeout"));
+  }
 
   /** Round-trip check; resolves on pong, rejects if not connected. */
   ping(): Promise<void> {
