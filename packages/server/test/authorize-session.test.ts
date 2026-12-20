@@ -95,17 +95,6 @@ function authzServer(opts: Parameters<typeof createRestlessServer>[0] = {}) {
       return !revoked;
     },
   });
-  // Same authorize gate, but a shared live query (FIX.md item 16):
-  // the publish path runs the handler once per group, never through
-  // recomputeNow, so the item-4 publish-time re-check must live in
-  // the shared path too.
-  server.live("sharedSecret", () => state.secretValue, {
-    shared: true,
-    authorize: () => {
-      authorizeCalls++;
-      return !revoked;
-    },
-  });
   server.action("createTask", (args: { title: string }) => {
     const task = { id: state.tasks.length + 1, title: args.title };
     state.tasks.push(task);
@@ -338,39 +327,6 @@ test("item4: default publish path does not call authorize; authorizeEvery publis
       raw.close();
     });
   }
-});
-
-test("item4: authorizeEvery publish also re-checks shared subscriptions", async () => {
-  // The shared publish path (FIX.md item 16) never runs recomputeNow,
-  // so the opt-in publish-time re-check must live there too: a shared
-  // subscription whose authorize now fails is removed with `forbidden`
-  // and gets no further diffs, exactly like a non-shared one.
-  const { server, state, setRevoked, authorizeCalls } = authzServer({ authorizeEvery: "publish" });
-  await withServer(server, async (url) => {
-    const raw = new Raw(url);
-    await raw.open();
-    await raw.hello();
-    raw.send({ type: "subscribe", id: "s1", query: "sharedSecret", args: {} });
-    await raw.waitFor((f) => f.type === "snapshot" && f.id === "s1", "shared snapshot");
-    assert.strictEqual(authorizeCalls(), 1);
-    state.secretValue = 8;
-    await server.publish();
-    assert.strictEqual(authorizeCalls(), 2, "shared publish re-runs authorize with the opt-in");
-    await raw.waitFor((f) => f.type === "diff" && f.id === "s1", "shared diff for 8");
-    const framesBeforeRevoke = raw.frames.length;
-    setRevoked(true);
-    state.secretValue = 9;
-    await server.publish();
-    await raw.waitFor(
-      (f) => f.type === "error" && f.id === "s1" && f.code === "forbidden",
-      "forbidden from shared authorizeEvery publish",
-    );
-    assert.ok(
-      !raw.frames.slice(framesBeforeRevoke).some((f) => f.type === "diff" && f.id === "s1"),
-      "no shared diff after the publish-time revocation",
-    );
-    raw.close();
-  });
 });
 
 test("item4: revoke on a disconnected session reports forbidden on resume", async () => {

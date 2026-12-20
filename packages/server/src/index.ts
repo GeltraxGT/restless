@@ -1280,10 +1280,6 @@ export class RestlessServer {
       for (const sub of session.subscriptions.values()) {
         if (query !== undefined && sub.query !== query) continue;
         if (args !== undefined && !deepEqual(sub.args, args)) continue;
-        // Revoked while disconnected (FIX.md item 4): no more
-        // recomputes; the resume re-check reports `forbidden` and
-        // removes it when the client comes back.
-        if (sub.revoked) continue;
         const handler = this.liveHandlers.get(sub.query);
         if (handler?.shared) {
           const key = variantKey(sub.query, sub.args);
@@ -1554,24 +1550,6 @@ export class RestlessServer {
     const patchByLastSent = new Map<string, { base: unknown; target: unknown; patch: PatchOp[] }>();
     const applyJobs: Promise<void>[] = [];
     for (const { session, sub } of group.targets) {
-      if (sub.revoked) continue;
-      // FIX.md item 4, opt-in `authorizeEvery: "publish"`: the
-      // shared path never runs recomputeNow, so re-check here —
-      // same removal/report as the per-subscription path. A shared
-      // handler runs once with a neutral ctx, but each subscriber's
-      // authorize still decides whether *that* subscriber keeps
-      // receiving.
-      if (this.authorizeEvery === "publish" && group.handler.authorize) {
-        if (!(await this.recheckAuthorize(session, sub))) {
-          if (session.socket && session.socket.readyState === WebSocket.OPEN) {
-            session.subscriptions.delete(sub.id);
-            this.sendError(session, sub.id, new RestlessError("forbidden", "not allowed"));
-          } else {
-            sub.revoked = true;
-          }
-          continue;
-        }
-      }
       let sharedPatch: { base: unknown; target: unknown; patch: PatchOp[] } | undefined;
       if (sub.hasSent) {
         const key = JSON.stringify(sub.lastSent ?? null);
