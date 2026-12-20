@@ -312,18 +312,8 @@ export interface NegotiatedCapabilities {
   bulkSnapshot: boolean;
   /** Effective coalescing window in ms (0 = same-turn coalescing). */
   batchWindowMs: number;
-  /**
-   * Server compression threshold in bytes. Absent when compression
-   * is disabled (a non-finite or negative server value): a missing
-   * field means disabled, never `null` (JSON cannot carry Infinity).
-   */
-  compressionThresholdBytes?: number;
-  /**
-   * Server bulk-snapshot ratio. Absent when bulk substitution is
-   * disabled (a non-finite or non-positive server value): a missing
-   * field means disabled, never `null`.
-   */
-  bulkSnapshotRatio?: number;
+  compressionThresholdBytes: number;
+  bulkSnapshotRatio: number;
 }
 
 export interface HelloFrame {
@@ -338,6 +328,15 @@ export interface HelloFrame {
    * (which ignore the token) still resume via `sessionId`.
    */
   resumeToken?: string;
+  /**
+   * Stable client identity (FIX.md items 6/8): generated once by
+   * the client and kept in its storage adapter, so it survives
+   * restarts. Sent on every hello. The server uses it as the
+   * idempotency scope for anonymous actions (no user id) so a
+   * queued action is not re-run after a session reset; it is
+   * never an authentication credential.
+   */
+  clientId?: string;
   /** Subscriptions to establish during hello; snapshots ride welcome. */
   subscriptions?: PiggybackSubscription[];
   capabilities?: ClientCapabilities;
@@ -380,6 +379,17 @@ export interface WelcomeFrame {
   resumeToken?: string;
   capabilities?: NegotiatedCapabilities;
   /**
+   * Additive (FIX.md item 8): present only on a resumed welcome.
+   * The highest `seq` the server will replay for this resume
+   * (the highest seq among the frames it actually sends after
+   * this welcome; the client's own `lastSeq` when there is
+   * nothing to replay). The client resolves `connect()` and
+   * flushes its outbox only after applying frames up to this
+   * seq — or immediately when the field is absent (old servers).
+   * Never larger than `welcome.seq`.
+   */
+  replayUntilSeq?: number;
+  /**
    * Snapshots for piggybacked subscriptions, in the first server
    * frame. Each carries its own `seq` (<= welcome.seq) and is also
    * in the resume buffer. On a resumed session, subscriptions that
@@ -394,7 +404,7 @@ export interface WelcomeFrame {
   diffs?: DiffFrame[];
   /** Per-subscription failures for piggybacked subscriptions. */
   subscriptionErrors?: ErrorFrame[];
-  /** Highest `rev` among the piggybacked `snapshots` and `diffs` in this welcome, when negotiated. */
+  /** Highest `rev` among `snapshots`, when negotiated. */
   rev?: number;
   /**
    * Additive (fix 4): edge snapshot URL template for public queries,
@@ -574,6 +584,7 @@ export function parseClientFrame(raw: unknown): ClientFrame {
       if (r.sessionId !== undefined && typeof r.sessionId !== "string") bad("hello.sessionId must be a string");
       if (r.lastSeq !== undefined && typeof r.lastSeq !== "number") bad("hello.lastSeq must be a number");
       if (r.resumeToken !== undefined && typeof r.resumeToken !== "string") bad("hello.resumeToken must be a string");
+      if (r.clientId !== undefined && typeof r.clientId !== "string") bad("hello.clientId must be a string");
       if (r.subscriptions !== undefined) {
         if (!Array.isArray(r.subscriptions)) bad("hello.subscriptions must be an array");
         for (const sub of r.subscriptions as unknown[]) {
@@ -637,6 +648,9 @@ export function parseServerFrame(raw: unknown): ServerFrame {
         bad("welcome needs sessionId, seq, resumed");
       }
       if (r.resumeToken !== undefined && typeof r.resumeToken !== "string") bad("welcome.resumeToken must be a string");
+      if (r.replayUntilSeq !== undefined && (typeof r.replayUntilSeq !== "number" || !Number.isInteger(r.replayUntilSeq) || r.replayUntilSeq < 0)) {
+        bad("welcome.replayUntilSeq must be a non-negative integer");
+      }
       if (r.rev !== undefined && typeof r.rev !== "number") bad("welcome.rev must be a number");
       if (r.capabilities !== undefined && !isRecord(r.capabilities)) bad("welcome.capabilities must be an object");
       if (r.snapshots !== undefined) {

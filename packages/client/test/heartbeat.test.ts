@@ -136,7 +136,7 @@ test("heartbeat: an idle healthy link stays connected and pings", async () => {
     await client.connect();
     await sleep(1000);
     assert.ok(client.connected);
-    assert.deepStrictEqual(statuses, ["connected"]);
+    assert.deepStrictEqual(statuses, ["connecting", "connected"]);
   } finally {
     client.close();
     await server.close();

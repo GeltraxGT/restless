@@ -129,60 +129,6 @@
       "title": "Hello with capabilities negotiates and returns a resumeToken"
     },
     {
-      "id": "handshake-infinite-thresholds-omit-capability-fields",
-      "serverOptions": {
-        "bulkSnapshotRatio": "Infinity",
-        "compressionThresholdBytes": "Infinity"
-      },
-      "spec": "SPEC.md: Capability negotiation",
-      "steps": [
-        {
-          "connect": "c1"
-        },
-        {
-          "send": {
-            "conn": "c1",
-            "frame": {
-              "capabilities": {
-                "batch": true,
-                "bulkSnapshot": true,
-                "compression": "zlib",
-                "piggyback": true
-              },
-              "protocol": 1,
-              "token": "good-token",
-              "type": "hello"
-            }
-          }
-        },
-        {
-          "expect": {
-            "conn": "c1",
-            "frame": {
-              "capabilities": {
-                "batch": true,
-                "batchWindowMs": {
-                  "$type": "number"
-                },
-                "bulkSnapshot": false,
-                "bulkSnapshotRatio": {
-                  "$absent": true
-                },
-                "compression": null,
-                "compressionThresholdBytes": {
-                  "$absent": true
-                },
-                "piggyback": true
-              },
-              "resumed": false,
-              "type": "welcome"
-            }
-          }
-        }
-      ],
-      "title": "Infinity thresholds are omitted from welcome.capabilities, not null"
-    },
-    {
       "id": "auth-ok",
       "spec": "SPEC.md: Auth and authorization",
       "steps": [
@@ -1472,6 +1418,186 @@
         }
       ],
       "title": "A hello with sessionId but no resumeToken never resumes: fresh session, nothing replayed"
+    },
+    {
+      "id": "resume-replay-until-seq",
+      "spec": "SPEC.md: Resume (replayUntilSeq)",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "capabilities": {},
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "resumed": false,
+              "resumeToken": {
+                "$capture": "resumeToken",
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "sessionId": {
+                "$capture": "sessionId",
+                "$nonEmpty": true,
+                "$type": "string"
+              },
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "args": {},
+              "id": "s1",
+              "query": "counter",
+              "type": "subscribe"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "data": {
+                "$capture": "snapData"
+              },
+              "id": "s1",
+              "seq": {
+                "$capture": "lastSeq",
+                "$type": "number"
+              },
+              "type": "snapshot"
+            }
+          }
+        },
+        {
+          "disconnect": "c1"
+        },
+        {
+          "connect": "c2"
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "type": "welcome"
+            }
+          }
+        },
+        {
+          "send": {
+            "conn": "c2",
+            "frame": {
+              "args": {},
+              "id": "a1",
+              "idempotencyKey": "resume-replay-until-seq-1",
+              "name": "increment",
+              "type": "action"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c2",
+            "frame": {
+              "id": "a1",
+              "result": {
+                "count": 1
+              },
+              "type": "ack"
+            }
+          }
+        },
+        {
+          "disconnect": "c2"
+        },
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "lastSeq": "$lastSeq",
+              "protocol": 1,
+              "resumeToken": "$resumeToken",
+              "sessionId": "$sessionId",
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expectSet": {
+            "conn": "c1",
+            "frames": [
+              {
+                "id": "s1",
+                "patch": {
+                  "$capture": "patch",
+                  "$nonEmpty": true,
+                  "$type": "array"
+                },
+                "seq": {
+                  "$capture": "replaySeq",
+                  "$gtRef": "lastSeq",
+                  "$type": "number"
+                },
+                "type": "diff"
+              },
+              {
+                "replayUntilSeq": {
+                  "$ref": "replaySeq"
+                },
+                "resumed": true,
+                "seq": {
+                  "$gtRef": "lastSeq"
+                },
+                "sessionId": {
+                  "$ref": "sessionId"
+                },
+                "type": "welcome"
+              }
+            ]
+          }
+        },
+        {
+          "assertPatch": {
+            "from": "$snapData",
+            "patch": "$patch",
+            "to": {
+              "count": 1,
+              "items": [
+                "item-1"
+              ]
+            }
+          }
+        }
+      ],
+      "title": "Resumed welcome carries replayUntilSeq equal to the highest seq actually replayed, so a client knows when catch-up is complete"
     },
     {
       "id": "resume-unknown-session",

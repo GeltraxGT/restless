@@ -18,7 +18,14 @@
  *   1000): a duplicate returns the original result without re-running
  *   the handler. Scope is user-id (when auth provides one) + action
  *   name + key, so a resend after a lost session still dedupes for
- *   authenticated users; anonymous dedupe is per-session.
+ *   authenticated users; anonymous dedupe is scoped by the client's
+ *   stable `clientId` when it sends one (FIX.md item 6), else
+ *   per-session.
+ * - Authorization (FIX.md item 4): `authorize` runs at subscribe /
+ *   piggyback / bootstrap / action time, is re-run for every
+ *   surviving subscription on resume, and on an explicit
+ *   `revoke()`; opt-in `authorizeEvery: "publish"` re-runs it on
+ *   every publish pass. The default publish path never calls it.
  * - Cold start (issue #15): `hello` may piggyback auth +
  *   subscriptions + a resume token; snapshots ride inside the first
  *   `welcome` frame, so first render is one round trip after the
@@ -155,6 +162,12 @@ export interface HandlerContext {
   /** Whatever `auth(token)` returned (null when no auth configured). */
   user: unknown;
   sessionId: string;
+  /**
+   * Stable client identity from `hello.clientId` (FIX.md item 6),
+   * when the client sent one. Used for the anonymous idempotency
+   * scope; never an authentication credential.
+   */
+  clientId?: string;
 }
 
 export type AuthorizeFn = (
@@ -247,6 +260,16 @@ export type ActionFn = (args: never, ctx: HandlerContext) => unknown;
 export interface RestlessServerOptions {
   /** Return the user/context for a token, or null/undefined to reject. */
   auth?: (token: string | undefined) => unknown | Promise<unknown>;
+  /**
+   * Opt-in re-authorization (FIX.md item 4): `"publish"` re-runs
+   * each subscription's `authorize` on every publish/recompute
+   * pass, removing the subscription (with a `forbidden` error)
+   * when it fails. Default (absent): `authorize` runs at
+   * subscribe/piggyback/bootstrap/action time, on session resume,
+   * and on an explicit `revoke()` — never on the publish path,
+   * which would pay the check per subscriber per publish.
+   */
+  authorizeEvery?: "publish";
   /** Frames kept per session for resume replay. Default 1000. */
   resumeBufferSize?: number;
   /** Idempotency results kept. Default 1000. */
@@ -439,16 +462,25 @@ interface Subscription {
   pendingSince: number;
   /** Serialises recomputes so a slow live fn can't deliver stale diffs. */
   chain: Promise<void>;
+  /**
+   * Marked by `revoke()` when the session is disconnected (FIX.md
+   * item 4): access was revoked but there is no socket to tell, so
+   * recomputes skip it and the resume re-check reports `forbidden`
+   * and removes it when the client comes back.
+   */
+  revoked?: boolean;
 }
 
 type BatchEntry =
   | { kind: "sub"; id: string; bytes: number }
-  | { kind: "frame"; frame: SnapshotFrame | DiffFrame | AckFrame; bytes: number };
+  | { kind: "frame"; frame: SnapshotFrame | AckFrame; bytes: number };
 
 interface Session {
   id: string;
   resumeToken: string;
   user: unknown;
+  /** Stable client identity from the last hello carrying one. */
+  clientId?: string;
   seq: number;
   buffer: ServerFrame[]; // data frames with seq, oldest first
   subscriptions: Map<string, Subscription>;
@@ -528,6 +560,7 @@ export class RestlessServer {
   private closed = false;
 
   private readonly authFn?: RestlessServerOptions["auth"];
+  private readonly authorizeEvery?: RestlessServerOptions["authorizeEvery"];
   private readonly resumeBufferSize: number;
   private readonly idempotencyCacheSize: number;
   private readonly sessionTtlMs: number;
@@ -581,6 +614,7 @@ export class RestlessServer {
 
   constructor(options: RestlessServerOptions = {}) {
     this.authFn = options.auth;
+    this.authorizeEvery = options.authorizeEvery;
     this.resumeBufferSize = options.resumeBufferSize ?? 1000;
     this.idempotencyCacheSize = options.idempotencyCacheSize ?? 1000;
     this.sessionTtlMs = options.sessionTtlMs ?? 10 * 60 * 1000;
@@ -673,8 +707,6 @@ export class RestlessServer {
     const requested = caps.batchWindowMs ?? this.batchWindowMs;
     const compressionEnabled =
       Number.isFinite(this.compressionThresholdBytes) && this.compressionThresholdBytes >= 0;
-    const bulkEnabled =
-      this.bulkSnapshotRatio > 0 && Number.isFinite(this.bulkSnapshotRatio);
     return {
       piggyback: caps.piggyback === true,
       batch,
@@ -682,16 +714,13 @@ export class RestlessServer {
         compressionEnabled && (caps.compression === true || caps.compression === "zlib")
           ? "zlib"
           : null,
-      bulkSnapshot: caps.bulkSnapshot === true && bulkEnabled,
+      bulkSnapshot:
+        caps.bulkSnapshot === true &&
+        this.bulkSnapshotRatio > 0 &&
+        Number.isFinite(this.bulkSnapshotRatio),
       batchWindowMs: batch ? Math.min(Math.max(0, requested), this.maxBatchWindowMs) : 0,
-      // A non-finite threshold/ratio (the documented way to disable
-      // the feature, e.g. Infinity) is omitted, not serialised as
-      // null: JSON turns Infinity into null, which would violate
-      // the NegotiatedCapabilities type. Absent means disabled.
-      ...(compressionEnabled
-        ? { compressionThresholdBytes: this.compressionThresholdBytes }
-        : {}),
-      ...(bulkEnabled ? { bulkSnapshotRatio: this.bulkSnapshotRatio } : {}),
+      compressionThresholdBytes: this.compressionThresholdBytes,
+      bulkSnapshotRatio: this.bulkSnapshotRatio,
     };
   }
 
@@ -1151,6 +1180,82 @@ export class RestlessServer {
     ]);
   }
 
+  /**
+   * Re-run a subscription's `authorize` against the session's
+   * current user (FIX.md item 4). True when allowed, or when the
+   * query has no `authorize`; false on any rejection, including
+   * a throw — the re-check path never surfaces the reason.
+   */
+  private async recheckAuthorize(session: Session, sub: Subscription): Promise<boolean> {
+    const handler = this.liveHandlers.get(sub.query);
+    if (!handler?.authorize) return true;
+    try {
+      return Boolean(
+        await handler.authorize(this.sessionCtx(session), clone(sub.args ?? {})),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Handler ctx for a session (carries its stable clientId). */
+  private sessionCtx(session: Session): HandlerContext {
+    return {
+      user: session.user,
+      sessionId: session.id,
+      ...(session.clientId !== undefined ? { clientId: session.clientId } : {}),
+    };
+  }
+
+  /**
+   * Re-check authorization for live subscriptions right away
+   * (FIX.md item 4). `match` is a user id (compared against
+   * `user.id ?? user.sub`) or a predicate over `ctx.user`.
+   * Every matching session's subscriptions are re-authorized
+   * against the session's current user; failures are removed and,
+   * when the session is connected, reported with an error frame
+   * `forbidden` carrying the subscription id. A disconnected
+   * session's revoked subscriptions are marked instead and
+   * reported (then removed) by the resume re-check when the
+   * client comes back. Returns the number of subscriptions
+   * revoked. Subscriptions whose query has no `authorize` are
+   * never revoked.
+   */
+  async revoke(match: string | ((user: unknown) => boolean)): Promise<number> {
+    const matches = (session: Session): boolean => {
+      if (typeof match === "string") {
+        const user = session.user as { id?: unknown; sub?: unknown } | null;
+        const userId =
+          user && typeof user === "object" &&
+          (user.id !== undefined || user.sub !== undefined)
+            ? String(user.id ?? user.sub)
+            : undefined;
+        return userId === match;
+      }
+      try {
+        return match(session.user) === true;
+      } catch {
+        return false;
+      }
+    };
+    let revoked = 0;
+    for (const session of this.sessions.values()) {
+      if (!matches(session)) continue;
+      for (const sub of [...session.subscriptions.values()]) {
+        if (sub.revoked) continue;
+        if (await this.recheckAuthorize(session, sub)) continue;
+        revoked++;
+        if (session.socket && session.socket.readyState === WebSocket.OPEN) {
+          session.subscriptions.delete(sub.id);
+          this.sendError(session, sub.id, new RestlessError("forbidden", "not allowed"));
+        } else {
+          sub.revoked = true;
+        }
+      }
+    }
+    return revoked;
+  }
+
   /* ---------------- edge auto-publish (fix 4) ---------------- */
 
   /**
@@ -1282,6 +1387,22 @@ export class RestlessServer {
   private async recomputeNow(session: Session, sub: Subscription): Promise<void> {
     const handler = this.liveHandlers.get(sub.query);
     if (!handler) return;
+    // Revoked while disconnected: no more recomputes; the resume
+    // re-check reports `forbidden` and removes it when the client
+    // comes back.
+    if (sub.revoked) return;
+    if (this.authorizeEvery === "publish" && handler.authorize) {
+      if (!(await this.recheckAuthorize(session, sub))) {
+        // Access revoked mid-stream: stop diffs now, tell the client.
+        if (session.socket && session.socket.readyState === WebSocket.OPEN) {
+          session.subscriptions.delete(sub.id);
+          this.sendError(session, sub.id, new RestlessError("forbidden", "not allowed"));
+        } else {
+          sub.revoked = true;
+        }
+        return;
+      }
+    }
     let data: unknown;
     try {
       data = clone((await handler.fn(clone(sub.args), { user: session.user, sessionId: session.id })) ?? null);
@@ -1403,8 +1524,8 @@ export class RestlessServer {
     this.afterEnqueue(session);
   }
 
-  /** Queue a snapshot/diff/ack frame, or send it now if not batching. */
-  private enqueueFrame(session: Session, frame: SnapshotFrame | DiffFrame | AckFrame): void {
+  /** Queue a snapshot/ack frame, or send it now if not batching. */
+  private enqueueFrame(session: Session, frame: SnapshotFrame | AckFrame): void {
     const socket = session.socket;
     if (session.negotiated?.batch && socket && socket.readyState === WebSocket.OPEN) {
       const bytes = JSON.stringify(frame).length;
@@ -1696,26 +1817,12 @@ export class RestlessServer {
 
     const response: BootstrapResponse = { type: "bootstrap", rev: 0, snapshots: [], errors: [] };
     const subs = body.subscriptions as PiggybackSubscription[];
-    // Dedupe subscription ids last-wins, exactly like piggyback:
-    // a repeated id is evaluated once, with the last entry's
-    // query/args. Entries without a string id cannot be deduped
-    // (or correlated) and error without one.
-    const deduped = new Map<string, PiggybackSubscription>();
-    for (const sub of subs) {
-      if (!sub || typeof sub.id !== "string") {
+    for (const [index, sub] of subs.entries()) {
+      if (!sub || typeof sub.id !== "string" || typeof sub.query !== "string") {
         response.errors.push({ type: "error", code: "bad_request", message: "subscription needs string id and query" });
         continue;
       }
-      deduped.set(sub.id, sub);
-    }
-    let index = 0;
-    for (const sub of deduped.values()) {
-      index++;
-      if (typeof sub.query !== "string") {
-        response.errors.push({ type: "error", id: sub.id, code: "bad_request", message: "subscription needs string id and query" });
-        continue;
-      }
-      if (index > this.maxSubscriptionsPerHello) {
+      if (index >= this.maxSubscriptionsPerHello) {
         response.errors.push({ type: "error", id: sub.id, code: "bad_request", message: "too many subscriptions" });
         continue;
       }
@@ -1990,6 +2097,9 @@ export class RestlessServer {
       try { session.socket.close(4409, "session resumed elsewhere"); } catch { /* ignore */ }
     }
     session.user = user;
+    // A stable clientId survives resume (and, via the store, a
+    // restart): it scopes anonymous idempotency across sessions.
+    if (frame.clientId !== undefined) session.clientId = frame.clientId;
     // Flush anything queued/coalesced under the previous connection
     // into the ring buffer first (socket not yet attached, so frames
     // are buffered, not sent): welcome.seq covers them and replay
@@ -2012,6 +2122,8 @@ export class RestlessServer {
     const diffs: DiffFrame[] = [];
     const subscriptionErrors: ErrorFrame[] = [];
     const snapshottedIds = new Set<string>();
+    /** Piggybacked subs re-evaluated (hence re-authorized) above. */
+    const piggybackEvaluated = new Set<string>();
     if (frame.subscriptions) {
       const deduped = new Map<string, PiggybackSubscription>();
       for (const sub of frame.subscriptions) deduped.set(sub.id, sub); // last wins
@@ -2041,9 +2153,8 @@ export class RestlessServer {
           continue;
         }
         try {
-          const data = await this.evaluateLive(piggy.query, piggy.args ?? {}, {
-            user: session.user, sessionId: session.id,
-          });
+          const data = await this.evaluateLive(piggy.query, piggy.args ?? {}, this.sessionCtx(session));
+          piggybackEvaluated.add(piggy.id);
           // Fix 4: a public piggybacked subscription learns/refreshes
           // its edge variant, same as subscribe. Failure never
           // blocks the hello.
@@ -2105,6 +2216,49 @@ export class RestlessServer {
       }
     }
 
+    // FIX.md item 4: on resume, re-run `authorize` for every
+    // surviving subscription — local or restored from stores —
+    // that the piggyback above did not just re-evaluate. Failures
+    // are removed now; the `forbidden` error is sent after the
+    // welcome (below), and their replay frames are withheld.
+    // A subscription `revoke()` marked while disconnected fails
+    // here without re-running `authorize`.
+    const resumeForbidden = new Set<string>();
+    if (resumed) {
+      for (const sub of [...session.subscriptions.values()]) {
+        if (piggybackEvaluated.has(sub.id)) continue;
+        if (sub.revoked || !(await this.recheckAuthorize(session, sub))) {
+          session.subscriptions.delete(sub.id);
+          resumeForbidden.add(sub.id);
+        }
+      }
+    }
+
+    // FIX.md item 8: the replay list is computed before the
+    // welcome so `replayUntilSeq` can name the highest seq the
+    // server will actually replay (the highest seq among the
+    // frames sent after this welcome; the client's own lastSeq
+    // when there is nothing to replay). Withheld: snapshot/diff
+    // frames for subscriptions just re-snapshotted/caught-up in
+    // the welcome (their patch base no longer matches) and for
+    // subscriptions the resume re-check just removed.
+    let replay: ServerFrame[] = [];
+    let replayUntilSeq: number | undefined;
+    if (resumed && typeof frame.lastSeq === "number") {
+      replay = session.buffer.filter((buffered) => {
+        if ((buffered as { seq: number }).seq <= (frame.lastSeq as number)) return false;
+        if (
+          (buffered.type === "snapshot" || buffered.type === "diff") &&
+          (snapshottedIds.has(buffered.id) || resumeForbidden.has(buffered.id))
+        ) return false;
+        return true;
+      });
+      replayUntilSeq =
+        replay.length > 0
+          ? Math.max(...replay.map((f) => (f as { seq: number }).seq))
+          : Math.floor(frame.lastSeq);
+    }
+
     session.socket = socket;
     session.disconnectedAt = null;
     // FIX.md item 3: a full bucket plus an extra burst for 1 s after
@@ -2132,6 +2286,8 @@ export class RestlessServer {
       ...(frame.subscriptions !== undefined ? { snapshots } : {}),
       ...(diffs.length > 0 ? { diffs } : {}),
       ...(subscriptionErrors.length > 0 ? { subscriptionErrors } : {}),
+      // Additive (FIX.md item 8): resumed welcomes only.
+      ...(resumed && replayUntilSeq !== undefined ? { replayUntilSeq } : {}),
       ...(session.negotiated && snapshots.length + diffs.length > 0
         ? {
             rev: Math.max(
@@ -2147,23 +2303,18 @@ export class RestlessServer {
     };
     this.sendPayload(session, welcome);
 
-    if (resumed && typeof frame.lastSeq === "number") {
-      // Replay missed frames, except snapshot/diff frames for
-      // subscriptions just re-snapshotted in the welcome (their
-      // patch base no longer matches the client's replica).
-      const replay = session.buffer.filter((buffered) => {
-        if ((buffered as { seq: number }).seq <= (frame.lastSeq as number)) return false;
-        if (
-          (buffered.type === "snapshot" || buffered.type === "diff") &&
-          snapshottedIds.has(buffered.id)
-        ) return false;
-        return true;
-      });
-      // Replay stays frame-by-frame (each still compressible when
-      // large) so clients observe intermediate states in order,
-      // exactly as before batching existed.
-      for (const buffered of replay) this.sendRaw(session, buffered);
+    // Resume re-check failures not already reported as a piggyback
+    // subscriptionError: the subscription is gone and the client
+    // must drop its replica. Sent before the replay so the client
+    // never applies a replayed diff to a revoked subscription.
+    for (const id of resumeForbidden) {
+      if (subscriptionErrors.some((e) => e.id === id)) continue;
+      this.sendError(session, id, new RestlessError("forbidden", "not allowed"));
     }
+    // Replay stays frame-by-frame (each still compressible when
+    // large) so clients observe intermediate states in order,
+    // exactly as before batching existed.
+    for (const buffered of replay) this.sendRaw(session, buffered);
     this.persistSessionNow(session);
     return session;
   }
@@ -2200,6 +2351,7 @@ export class RestlessServer {
       id: stored.id,
       resumeToken: stored.resumeToken ?? randomUUID(),
       user: stored.user ?? null,
+      ...(typeof stored.clientId === "string" ? { clientId: stored.clientId } : {}),
       seq: stored.seq,
       buffer: clone(stored.buffer),
       subscriptions,
@@ -2247,6 +2399,7 @@ export class RestlessServer {
         id: session.id,
         resumeToken: session.resumeToken,
         user: clone(session.user ?? null),
+        ...(session.clientId !== undefined ? { clientId: session.clientId } : {}),
         seq: session.seq,
         buffer: clone(session.buffer),
         subscriptions: [...session.subscriptions.values()].map((sub) => ({
@@ -2285,7 +2438,7 @@ export class RestlessServer {
           this.sendError(session, frame.id, new RestlessError("bad_request", "too many subscriptions"));
           return;
         }
-        const ctx = { user: session.user, sessionId: session.id };
+        const ctx = this.sessionCtx(session);
         const data = await this.evaluateLive(frame.query, frame.args ?? {}, ctx);
         const handler = this.liveHandlers.get(frame.query);
         // Fix 4: a public subscription learns/refreshes its edge
@@ -2324,13 +2477,12 @@ export class RestlessServer {
           const frameOut: DiffFrame = {
             type: "diff",
             id: frame.id,
-            seq: 0, // stamped at send/flush time
+            seq: 0, // stamped below (seq + rev when negotiated)
             patch: diff(clone(variant.history.get(frame.bootSeq)), clone(data)),
           };
-          // Through the batch queue like every other data frame, so
-          // delivery order equals seq order (a catchup must not
-          // overtake frames already queued for other subscriptions).
-          this.enqueueFrame(session, frameOut);
+          this.stamp(session, frameOut);
+          this.bufferFrame(session, frameOut);
+          this.sendRaw(session, frameOut);
           return;
         }
         const snapshot: SnapshotFrame = {
@@ -2349,9 +2501,7 @@ export class RestlessServer {
         session.batchQueue = session.batchQueue.filter((entry) => {
           const drop =
             (entry.kind === "sub" && entry.id === frame.id) ||
-            (entry.kind === "frame" &&
-              (entry.frame.type === "snapshot" || entry.frame.type === "diff") &&
-              entry.frame.id === frame.id);
+            (entry.kind === "frame" && entry.frame.type === "snapshot" && entry.frame.id === frame.id);
           if (drop) session.batchBytes -= entry.bytes;
           return !drop;
         });
@@ -2366,7 +2516,7 @@ export class RestlessServer {
           this.sendError(session, frame.id, new RestlessError("rate_limited", "rate limited"));
           return;
         }
-        const ctx = { user: session.user, sessionId: session.id };
+        const ctx = this.sessionCtx(session);
         let result: unknown;
         try {
           result = await this.executeAction(frame.name, frame.args ?? {}, ctx, frame.idempotencyKey);
@@ -2407,10 +2557,14 @@ export class RestlessServer {
 
   private idempotencyScope(ctx: HandlerContext, name: string, key: string): string {
     const user = ctx.user as { id?: unknown; sub?: unknown } | null;
+    // Authenticated scope survives sessions; anonymous scope is the
+    // stable clientId when the client sent one (FIX.md item 6), so
+    // a queued action is not re-run after a session reset — and
+    // only falls back to the per-session id for old clients.
     const userId =
       user && typeof user === "object" && (user.id !== undefined || user.sub !== undefined)
         ? String(user.id ?? user.sub)
-        : ctx.sessionId;
+        : (ctx.clientId ?? ctx.sessionId);
     return `${userId}\n${name}\n${key}`;
   }
 

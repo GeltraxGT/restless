@@ -45,8 +45,14 @@ Built in:
 - **Idempotency** — action keys deduped in a bounded cache (default
   1000). Duplicates return the original result without re-running
   the handler; in-flight duplicates wait for the original. Scope is
-  user-id + action + key (per-session when anonymous). Failures are
+  user-id + action + key (the client's stable `clientId` when
+  anonymous, per-session only for old clients). Failures are
   not cached, so a retry may succeed.
+- **Authorization re-check** — `authorize` is re-run for every
+  surviving subscription on resume, and on `server.revoke(userId |
+  predicate)`; opt-in `authorizeEvery: "publish"` re-runs it on
+  every publish pass. Failures remove the subscription with a
+  `forbidden` error. The default publish path never calls it.
 - **Backpressure** — when a socket's `bufferedAmount` passes
   `backpressureBytes` (default 1 MiB), diffs coalesce: only the
   latest state per subscription is kept and one diff is sent on

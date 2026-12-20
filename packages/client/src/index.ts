@@ -35,6 +35,16 @@
  *   with `rate_limited` never ran — it stays in the outbox, its
  *   promise stays pending, and the client retries it with backoff
  *   instead of rejecting. The socket stays usable throughout.
+ * - A welcome with `replayUntilSeq` (FIX.md item 8) holds
+ *   `connect()` and the outbox flush until the replayed frames are
+ *   applied; a welcome without it (old servers) behaves as before.
+ *   A fresh session after a previous one fires `onSessionReset`
+ *   (FIX.md item 6) after re-subscribing and before the outbox
+ *   flushes, so the app can re-establish session-scoped state
+ *   first; `call()` with `bypassOutbox: true` sends immediately
+ *   even during that wait. A `forbidden` error for a subscription
+ *   (FIX.md item 4) clears its replica and is reported via
+ *   `onError`.
  * - Cold start (issue #15): hello piggybacks auth + every current
  *   subscription + the resume token, and snapshots arrive inside
  *   the first `welcome` frame — one round trip after socket open,
@@ -178,12 +188,40 @@ export interface RestlessClientOptions {
   storage?: StorageAdapter;
   /** Storage key for the persisted outbox. Default "restless.outbox". */
   storageKey?: string;
+  /**
+   * Storage key for the stable client id. Default
+   * "restless.clientId". The id is generated once, kept in the
+   * storage adapter, and sent in every hello so the server can
+   * scope anonymous idempotency across session resets (FIX.md
+   * item 6). Without a storage adapter it is per-instance.
+   */
+  clientIdKey?: string;
   /** true (default), false, or backoff tuning. */
   reconnect?: boolean | ReconnectOptions;
   /** Called for error frames not tied to a pending call (e.g. a forbidden subscription). */
   onError?: (error: RestlessError, frame: ErrorFrame) => void;
-  /** Called on connect/disconnect transitions (after welcome / on socket close). */
-  onStatus?: (status: "connected" | "disconnected") => void;
+  /**
+   * Called on connect/disconnect transitions. `connecting` when a
+   * socket attempt starts, `connected` on every welcome (as
+   * before), `resumed` just before `connected` on a resumed
+   * welcome, `reset` just before `connected` when the welcome
+   * starts a fresh session after a previous one, and
+   * `disconnected` when a welcomed socket goes down.
+   */
+  onStatus?: (status: "connecting" | "connected" | "resumed" | "reset" | "disconnected") => void;
+  /**
+   * Called when a welcome starts a fresh session after a previous
+   * one (FIX.md item 6: server restart, session expiry). Fires
+   * after re-subscribing and before the outbox flushes, so the
+   * app can re-establish session-scoped state (e.g. re-join a
+   * game) before queued actions run. When it returns a promise
+   * the client awaits it (bounded by `sessionResetTimeoutMs`,
+   * then continues and reports through `onError`). It never
+   * fires on the first connect.
+   */
+  onSessionReset?: (info: { previousSessionId: string; newSessionId: string }) => void | Promise<void>;
+  /** Max time to await `onSessionReset` before continuing. Default 10000. */
+  sessionResetTimeoutMs?: number;
   /**
    * Dead-link detection. Any frame from the server proves the link is
    * alive; after `heartbeatMs` of silence the client sends a `ping`
@@ -217,6 +255,15 @@ export interface CallOptions<T = never> {
    * never replaced. Unkeyed calls are never coalesced.
    */
   coalesceKey?: string;
+  /**
+   * Send this call immediately even while the client is waiting
+   * out a session reset / replay catch-up (FIX.md item 6):
+   * calls made inside `onSessionReset` jump the not-yet-flushed
+   * outbox, so session-scoped setup (e.g. re-join) runs before
+   * queued offline actions. When disconnected it queues like a
+   * normal call; when already caught up it behaves identically.
+   */
+  bypassOutbox?: boolean;
 }
 
 export interface LiveSubscription<T = unknown> {
@@ -238,13 +285,6 @@ interface Subscription {
   hasData: boolean;
   /** True once a subscribe frame has been sent for the current session. */
   serverKnown: boolean;
-  /**
-   * A diverged-replica re-subscribe is already in flight for this
-   * subscription (see recoverDiverged): one per connection, so a
-   * burst of unappliable diffs cannot storm re-subscribes. Cleared
-   * when the fresh snapshot lands, or when the session resets.
-   */
-  resubscribePending: boolean;
   overlays: Map<string, (draft: never) => unknown>;
   error: RestlessError | null;
   /** Highest rev applied to the authoritative replica. */
@@ -294,16 +334,30 @@ function nextId(prefix: string): string {
   return `${prefix}${idCounter.toString(36)}-${rand}`;
 }
 
+/** Stable client identity (FIX.md item 6): a UUID when the runtime
+ *  has one, else a unique-enough local id. (randomUUID must be
+ *  called on its Crypto receiver — detaching it throws.) */
+function newClientId(): string {
+  const cryptoObj = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") return cryptoObj.randomUUID();
+  return nextId("c");
+}
+
 export class RestlessClient {
   private readonly url: string;
   private readonly token?: string;
   private readonly WebSocketImpl?: WebSocketImpl;
   private readonly storage?: StorageAdapter;
   private readonly storageKey: string;
+  private readonly clientIdKey: string;
+  /** Stable identity sent in every hello (FIX.md item 6). */
+  private readonly stableClientId: string;
   private readonly reconnectOpts: ReconnectOptions | null;
   private readonly randomFn: () => number;
   private readonly onError?: RestlessClientOptions["onError"];
   private readonly onStatus?: RestlessClientOptions["onStatus"];
+  private readonly onSessionReset?: RestlessClientOptions["onSessionReset"];
+  private readonly sessionResetTimeoutMs: number;
   private readonly piggyback: boolean;
   private readonly batch: boolean;
   private readonly batchWindowMs?: number;
@@ -342,6 +396,15 @@ export class RestlessClient {
   private wakeListener: (() => void) | null = null;
   private negotiated: NegotiatedCapabilities | null = null;
   private lastSeq = 0;
+  /** False between a welcome and the end of its post-welcome
+   *  sequence (reset hook + replay gate): normal calls queue
+   *  instead of sending until the client is caught up. */
+  private sendGateOpen = true;
+  /** Generation of the current welcome's post-welcome run; a
+   *  newer socket/close abandons an older run. */
+  private connectGeneration = 0;
+  /** Pending replay gate: resolve once lastSeq reaches `until`. */
+  private replayGate: { until: number; generation: number; resolve: () => void } | null = null;
   /** Serialises inbound frames (compressed frames inflate async). */
   private frameChain: Promise<void> = Promise.resolve();
   private bootstrapGeneration = 0;
@@ -353,6 +416,14 @@ export class RestlessClient {
   private rateLimitRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private rateLimitRetryDelayMs = 250;
   private static readonly RATE_LIMIT_RETRY_MAX_MS = 5000;
+  /**
+   * Entry ids sent on the current connection. Cleared when the
+   * socket drops, so a reconnect re-sends unacked entries; the
+   * post-welcome flush skips ids in here (FIX.md item 6: a
+   * bypassOutbox call must not be sent twice). Never persisted —
+   * distinct from OutboxEntry.sent, the sticky #13 coalesce guard.
+   */
+  private sentThisConnection = new Set<string>();
 
   constructor(url: string, options: RestlessClientOptions = {}) {
     this.url = url;
@@ -362,6 +433,8 @@ export class RestlessClient {
       (globalThis as unknown as { WebSocket?: WebSocketImpl }).WebSocket;
     this.storage = options.storage;
     this.storageKey = options.storageKey ?? "restless.outbox";
+    this.clientIdKey = options.clientIdKey ?? "restless.clientId";
+    this.stableClientId = this.loadClientId();
     this.reconnectOpts =
       options.reconnect === false
         ? null
@@ -372,6 +445,8 @@ export class RestlessClient {
     this.attachNetListeners();
     this.onError = options.onError;
     this.onStatus = options.onStatus;
+    this.onSessionReset = options.onSessionReset;
+    this.sessionResetTimeoutMs = options.sessionResetTimeoutMs ?? 10000;
     this.heartbeatMs = options.heartbeatMs ?? 15_000;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? this.heartbeatMs * 2;
     // Browsers: throttled background timers can't be trusted, so check
@@ -486,6 +561,34 @@ export class RestlessClient {
     return this.advertisedEdgeSnapshotUrl;
   }
 
+  /** Stable client identity sent in `hello.clientId` (FIX.md item 6). */
+  get clientId(): string {
+    return this.stableClientId;
+  }
+
+  /**
+   * Stable identity for this client: persisted in the storage
+   * adapter when there is one, so it survives restarts;
+   * per-instance otherwise.
+   */
+  private loadClientId(): string {
+    if (!this.storage) return newClientId();
+    try {
+      const existing = this.storage.getItem(this.clientIdKey);
+      if (existing) return existing;
+    } catch {
+      return newClientId();
+    }
+    const fresh = newClientId();
+    try {
+      this.storage.setItem(this.clientIdKey, fresh);
+    } catch {
+      // Storage full/blocked: the in-memory id still works for
+      // this instance's lifetime.
+    }
+    return fresh;
+  }
+
   /* ---------------- connection lifecycle ---------------- */
 
   connect(): Promise<void> {
@@ -517,6 +620,8 @@ export class RestlessClient {
       g.removeEventListener?.("online", this.wakeListener);
       this.wakeListener = null;
     }
+    this.connectGeneration++;
+    this.resolveReplayGate();
     this.bootstrapGeneration++;
     this.detachNetListeners();
     if (this.reconnectTimer) {
@@ -562,6 +667,8 @@ export class RestlessClient {
   }
 
   private openSocket(): void {
+    this.connectGeneration++;
+    this.onStatus?.("connecting");
     if (!this.WebSocketImpl) {
       const error = new RestlessError(
         "internal",
@@ -611,6 +718,9 @@ export class RestlessClient {
         ...(this.token !== undefined ? { token: this.token } : {}),
         ...(this.sessionId ? { sessionId: this.sessionId, lastSeq: this.lastSeq } : {}),
         ...(this.resumeToken ? { resumeToken: this.resumeToken } : {}),
+        // Stable identity (FIX.md item 6): scopes anonymous
+        // idempotency across session resets. Always sent.
+        clientId: this.stableClientId,
         ...(piggybackSubs.length > 0 ? { subscriptions: piggybackSubs } : {}),
         capabilities,
       };
@@ -632,6 +742,7 @@ export class RestlessClient {
         }
         if (this.socket !== socket) return;
         this.handleFrame(frame);
+        this.checkReplayGate();
       });
     });
     socket.addEventListener("close", () => {
@@ -767,6 +878,13 @@ export class RestlessClient {
   private handleSocketDown(_cause: unknown): void {
     const wasWelcomed = this.welcomed;
     this.welcomed = false;
+    // Anything sent but unacked must be re-sent on reconnect, so
+    // the per-connection sent markers are cleared (the sticky
+    // OutboxEntry.sent coalesce guard is untouched).
+    this.sentThisConnection.clear();
+    // A post-welcome wait (replay gate) ends here; its run is
+    // abandoned (generation check) and the next welcome restarts it.
+    this.resolveReplayGate();
     if (wasWelcomed) this.onStatus?.("disconnected");
     if (this.intentionalClose || this.fatal) {
       if (this.connectReject) {
@@ -831,6 +949,122 @@ export class RestlessClient {
     this.openSocket();
   }
 
+  /**
+   * Post-welcome sequence (FIX.md items 6 and 8). Runs async so
+   * replay frames keep flowing while it waits: on a session reset
+   * the app hook runs first (bounded), then the replay gate, and
+   * only then the outbox flushes and connect() resolves. A newer
+   * socket (generation change) or close() abandons this run
+   * without flushing or resolving — the next welcome restarts it.
+   */
+  private async finishConnect(opts: {
+    isReset: boolean;
+    previousSessionId: string | null;
+    replayUntilSeq: number | undefined;
+    generation: number;
+  }): Promise<void> {
+    const { isReset, previousSessionId, replayUntilSeq, generation } = opts;
+    // Until the gate opens, normal calls queue in the outbox
+    // instead of sending (only bypassOutbox calls go out now).
+    this.sendGateOpen = false;
+    if (isReset && this.onSessionReset && previousSessionId !== null) {
+      await this.awaitSessionReset(
+        this.onSessionReset({
+          previousSessionId,
+          newSessionId: this.sessionId as string,
+        }),
+      );
+      if (generation !== this.connectGeneration || this.intentionalClose) return;
+    }
+    if (replayUntilSeq !== undefined && this.lastSeq < replayUntilSeq) {
+      await this.awaitReplay(replayUntilSeq, generation);
+      if (generation !== this.connectGeneration || this.intentionalClose) return;
+    }
+    this.sendGateOpen = true;
+    this.flushOutbox(true);
+    this.connectResolve?.();
+    this.clearConnectWaiters();
+  }
+
+  /** Await the reset hook, bounded; timeout/throw → onError, continue. */
+  private async awaitSessionReset(hook: void | Promise<void>): Promise<void> {
+    const timeoutMs = this.sessionResetTimeoutMs;
+    let timeoutFired = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        timeoutFired = true;
+        this.onError?.(
+          new RestlessError("internal", "onSessionReset timed out"),
+          { type: "error", code: "internal", message: "onSessionReset timed out" },
+        );
+        resolve();
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      await Promise.race([
+        Promise.resolve(hook).catch((e: unknown) => {
+          // A late throw after the timeout already reported is
+          // swallowed; the client continues either way.
+          if (!timeoutFired) throw e;
+        }),
+        timeout,
+      ]);
+    } catch (e) {
+      const error =
+        e instanceof RestlessError
+          ? e
+          : new RestlessError("internal", e instanceof Error ? e.message : "onSessionReset failed");
+      this.onError?.(error, { type: "error", code: "internal", message: error.message });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Resolve once lastSeq reaches `until` (or this run is abandoned). */
+  private awaitReplay(until: number, generation: number): Promise<void> {
+    if (this.lastSeq >= until) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.replayGate = { until, generation, resolve };
+    });
+  }
+
+  /** Called after every applied frame: release the replay gate. */
+  private checkReplayGate(): void {
+    const gate = this.replayGate;
+    if (!gate) return;
+    if (this.lastSeq >= gate.until || gate.generation !== this.connectGeneration) {
+      this.replayGate = null;
+      gate.resolve();
+    }
+  }
+
+  /** Release a pending replay gate (socket down / close). */
+  private resolveReplayGate(): void {
+    if (!this.replayGate) return;
+    const gate = this.replayGate;
+    this.replayGate = null;
+    gate.resolve();
+  }
+
+  /**
+   * Drop the replica for a subscription the server refused
+   * (FIX.md item 4): no more diffs will arrive for it, so stale
+   * data must not stay on screen. The subscription itself stays
+   * registered (serverKnown, so it retries on the next hello —
+   * access may have been re-granted by then).
+   */
+  private clearReplica(sub: Subscription, error: RestlessError): void {
+    sub.serverData = undefined;
+    sub.hasServerData = false;
+    sub.data = undefined;
+    sub.hasData = false;
+    sub.overlays.clear();
+    sub.bootPendingCatchup = false;
+    sub.error = error;
+  }
+
   /* ---------------- frames ---------------- */
 
   private send(frame: ClientFrame): boolean {
@@ -852,7 +1086,13 @@ export class RestlessClient {
         if (frame.edgeSnapshotUrl !== undefined) {
           this.advertisedEdgeSnapshotUrl = frame.edgeSnapshotUrl;
         }
+        const previousSessionId = this.sessionId;
         const resumed = frame.resumed && frame.sessionId === this.sessionId;
+        // A fresh session after a previous one: the app's
+        // session-scoped state is gone (FIX.md item 6). The first
+        // connect (no previous session) is not a reset.
+        const isReset =
+          !resumed && previousSessionId !== null && frame.sessionId !== previousSessionId;
         this.sessionId = frame.sessionId;
         if (frame.resumeToken) this.resumeToken = frame.resumeToken;
         this.negotiated = frame.capabilities ?? null;
@@ -860,13 +1100,12 @@ export class RestlessClient {
           // Fresh session: server has no subscriptions for us,
           // except any piggybacked ones snapshotted below.
           this.lastSeq = frame.seq;
-          for (const sub of this.subscriptions.values()) {
-            sub.serverKnown = false;
-            sub.resubscribePending = false;
-          }
-        } else {
-          this.lastSeq = Math.max(this.lastSeq, frame.seq);
+          for (const sub of this.subscriptions.values()) sub.serverKnown = false;
         }
+        // On a resumed welcome lastSeq does NOT jump to
+        // welcome.seq: it advances only as replayed frames are
+        // applied, so a socket lost mid-replay still resumes the
+        // missing frames (FIX.md item 8).
         this.welcomed = true;
         this.reconnectAttempt = 0;
         // Piggyback snapshots/diffs/errors ride this first frame.
@@ -888,7 +1127,8 @@ export class RestlessClient {
           if (sub) {
             sub.serverKnown = true; // retry happens on next hello
             const error = new RestlessError(err.code, err.message);
-            sub.error = error;
+            if (err.code === "forbidden") this.clearReplica(sub, error);
+            else sub.error = error;
             this.onError?.(error, err);
           }
         }
@@ -902,10 +1142,21 @@ export class RestlessClient {
           if (!sub.serverKnown) this.maybeSubscribe(sub);
         }
         this.rateLimitRetryDelayMs = 250;
-        this.flushOutbox();
+        // Status: the specific transition first, then "connected"
+        // (which still fires on every welcome, as before).
+        if (resumed) this.onStatus?.("resumed");
+        else if (isReset) this.onStatus?.("reset");
         this.onStatus?.("connected");
-        this.connectResolve?.();
-        this.clearConnectWaiters();
+        // The rest is async and must not block frame handling:
+        // on a reset the app hook runs first, then we wait for
+        // the replay to land (item 8); only then does the outbox
+        // flush and connect() resolve.
+        void this.finishConnect({
+          isReset,
+          previousSessionId,
+          replayUntilSeq: frame.replayUntilSeq,
+          generation: this.connectGeneration,
+        });
         return;
       }
       case "batch": {
@@ -926,22 +1177,16 @@ export class RestlessClient {
       case "diff": {
         this.lastSeq = Math.max(this.lastSeq, frame.seq);
         const sub = this.subscriptions.get(frame.id);
-        if (!sub) return; // unknown id: dropped, seq still advances
-        if (!sub.hasServerData) {
-          // The snapshot never landed (dropped in transit), so this
-          // diff has no base to apply to. Re-subscribe for a fresh
-          // snapshot instead of silently dropping it while advancing
-          // lastSeq — resume could never heal that replica.
-          this.recoverDiverged(sub);
-          return;
-        }
+        if (!sub || !sub.hasServerData) return;
         const before = sub.serverData;
         try {
           sub.serverData = applyPatch(sub.serverData, frame.patch);
         } catch {
           // Replica diverged (shouldn't happen with seq-ordered
           // delivery): force a fresh snapshot (no bootSeq this time).
-          this.recoverDiverged(sub);
+          sub.bootPendingCatchup = false;
+          sub.serverKnown = false;
+          if (this.connected) this.sendSubscribe(sub);
           return;
         }
         if (frame.rev !== undefined) sub.appliedRev = Math.max(sub.appliedRev, frame.rev);
@@ -999,7 +1244,12 @@ export class RestlessClient {
           return;
         }
         const sub = frame.id ? this.subscriptions.get(frame.id) : undefined;
-        if (sub) sub.error = error;
+        if (sub) {
+          // A forbidden subscription is gone server-side: drop
+          // its replica (FIX.md item 4). Other errors only record.
+          if (frame.code === "forbidden") this.clearReplica(sub, error);
+          else sub.error = error;
+        }
         this.onError?.(error, frame);
         return;
       }
@@ -1016,23 +1266,6 @@ export class RestlessClient {
     }
   }
 
-  /**
-   * A subscription whose replica cannot apply a diff (no snapshot
-   * yet, or the patch fails): mark it not-server-known and
-   * re-subscribe for a fresh snapshot. Debounced to one
-   * re-subscribe per connection — while one is in flight, further
-   * unappliable diffs for the same subscription are dropped
-   * without another subscribe. The flag clears when the fresh
-   * snapshot lands (applySnapshot) or the session resets.
-   */
-  private recoverDiverged(sub: Subscription): void {
-    if (sub.resubscribePending) return;
-    sub.resubscribePending = true;
-    sub.bootPendingCatchup = false;
-    sub.serverKnown = false;
-    if (this.connected) this.sendSubscribe(sub);
-  }
-
   private applySnapshot(
     sub: Subscription,
     data: unknown,
@@ -1041,7 +1274,6 @@ export class RestlessClient {
   ): void {
     sub.serverData = clone(data);
     sub.hasServerData = true;
-    sub.resubscribePending = false;
     sub.bootPendingCatchup = false;
     if (rev !== undefined) sub.appliedRev = Math.max(sub.appliedRev, rev);
     sub.error = null;
@@ -1109,7 +1341,6 @@ export class RestlessClient {
       data: undefined,
       hasData: false,
       serverKnown: false,
-      resubscribePending: false,
       overlays: new Map(),
       error: null,
       appliedRev: 0,
@@ -1340,7 +1571,12 @@ export class RestlessClient {
         this.outbox.push(entry);
       }
       this.persistOutbox();
-      if (this.connected) {
+      // Send now when connected and caught up — or right away when
+      // the caller bypassed the outbox (FIX.md item 6: calls made
+      // inside onSessionReset jump the not-yet-flushed queue).
+      // Otherwise the entry stays queued and flushes when the
+      // post-welcome gate opens or on (re)connect.
+      if (this.connected && (this.sendGateOpen || options.bypassOutbox === true)) {
         const entry = this.outbox.find((e) => e.id === id);
         if (entry) {
           this.sendAction(entry);
@@ -1357,19 +1593,31 @@ export class RestlessClient {
     return this.call<R>(name, args, options);
   }
 
-  private sendAction(entry: OutboxEntry): void {
+  private sendAction(entry: OutboxEntry): boolean {
     entry.sent = true; // sent entries are never coalesced away (#13)
-    this.send({
+    const ok = this.send({
       type: "action",
       id: entry.id,
       name: entry.name,
       args: clone(entry.args),
       idempotencyKey: entry.idempotencyKey,
     });
+    if (ok) this.sentThisConnection.add(entry.id);
+    return ok;
   }
 
-  private flushOutbox(): void {
-    for (const entry of [...this.outbox]) this.sendAction(entry);
+  /**
+   * Flush every outbox entry. `skipSentThisConnection` is true
+   * only for the post-welcome flush (FIX.md item 6/8): entries
+   * already sent on this connection — e.g. a bypassOutbox call
+   * made inside onSessionReset — must not be sent twice. The
+   * rate-limit retry re-sends everything, so it never skips.
+   */
+  private flushOutbox(skipSentThisConnection = false): void {
+    for (const entry of [...this.outbox]) {
+      if (skipSentThisConnection && this.sentThisConnection.has(entry.id)) continue;
+      this.sendAction(entry);
+    }
     this.persistOutbox(); // record sent=true for the flushed entries
   }
 

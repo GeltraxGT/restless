@@ -116,12 +116,6 @@ the server is the authority and diffs flow one way.
   still resume. If both identifiers are sent they must agree.
   Duplicate subscription ids: last wins. Servers cap the count
   (default 100); excess subscriptions get per-subscription errors.
-  The `piggyback` capability flag is advisory only: the server
-  honours `hello.subscriptions` whether or not the client set
-  `capabilities.piggyback` — the flag only signals client support.
-  This is intentional, not a bug: enforcing it would break older
-  clients that piggyback without advertising, and honouring the
-  subscriptions is harmless.
   A piggybacked subscription may carry `bootSeq` (fix 4): when the
   query is public and the server still holds that edge state, the
   welcome answers with a diff in `welcome.diffs` instead of a full
@@ -165,6 +159,7 @@ becomes its ISO string, `undefined` object members are dropped).
 | | `sessionId` | no | string, previous session to resume |
 | | `lastSeq` | no | number, highest `seq` applied; resume is only attempted when present |
 | | `resumeToken` | no | string, opaque token from a previous extended `welcome` |
+| | `clientId` | no | string, stable client identity (kept in the client's storage adapter); scopes anonymous idempotency across session resets, never a credential |
 | | `subscriptions` | no | array of `{id, query, args?, bootSeq?}` (piggyback, below) |
 | | `capabilities` | no | object, see negotiation table below |
 | `subscribe` | `id`, `query` | yes | strings; reusing an `id` replaces that subscription |
@@ -193,21 +188,19 @@ close-code table below close the socket.
 
 | `hello.capabilities` field | Type | Negotiated result in `welcome.capabilities` |
 |---|---|---|
-| `piggyback` | boolean | echoed as `piggyback` — note the server processes `hello.subscriptions` **whether or not** this is `true`; the flag only advertises client support (see Cold start, below — this is intentional) |
+| `piggyback` | boolean | echoed as `piggyback` — note the server processes `hello.subscriptions` **whether or not** this is `true`; the flag only advertises client support |
 | `batch` | boolean | `batch` is `true` only if requested and the server's `batchWindowMs >= 0` |
 | `compression` | boolean or `"zlib"` | `compression: "zlib"` if `true` or `"zlib"` was offered and the server threshold is finite and `>= 0`, else `null` |
 | `bulkSnapshot` | boolean | `true` only if requested and the server ratio is finite and `> 0` |
 | `batchWindowMs` | number `>= 0` | effective window: requested (or server default 4) clamped to `[0, maxBatchWindowMs]` (default 50); `0` when batch is off |
-| — | — | `compressionThresholdBytes` is present only when compression is enabled (finite server threshold `>= 0`); `bulkSnapshotRatio` only when bulk substitution is enabled (finite server ratio `> 0`). An absent field means disabled — it is omitted, never `null`, because JSON cannot carry the `Infinity` a server uses to disable the feature |
 
 `welcome.capabilities` is present iff the hello carried a
 `capabilities` object (even an empty/all-false one), and then
-always contains the five fields `piggyback`, `batch`,
-`compression`, `bulkSnapshot`, `batchWindowMs`, plus
-`compressionThresholdBytes` / `bulkSnapshotRatio` only when the
-corresponding feature is enabled (see the table). A client must
-treat a missing threshold/ratio field as "feature disabled".
-Unknown capability keys are ignored; wrongly-typed known keys are
+always contains all seven fields: `piggyback`, `batch`,
+`compression`, `bulkSnapshot`, `batchWindowMs`,
+`compressionThresholdBytes`, `bulkSnapshotRatio` (the last two
+echo server configuration even when the feature is off). Unknown
+capability keys are ignored; wrongly-typed known keys are
 `bad_request`. Sessions with a `capabilities` object are
 "negotiated" and get `rev` on data frames; sessions without one
 never see `rev`, `batch`, or `compressed` frames and never get a
@@ -242,7 +235,15 @@ bulk snapshot substitution.
   fix 4) advertises the edge snapshot URL template for public queries.
   `resumed: true` means the server replayed
   the frames the client missed; `false` means the client must
-  re-subscribe and accept fresh snapshots. For an extended hello
+  re-subscribe and accept fresh snapshots. A resumed welcome also
+  carries `replayUntilSeq` (FIX.md item 8): the highest `seq` the
+  server will replay after it — the highest `seq` among the frames
+  it actually sends, or the client's own `lastSeq` when there is
+  nothing to replay. It is never larger than `welcome.seq`. A
+  client that understands it waits until it has applied frames up
+  to that `seq` before resolving `connect()` and flushing its
+  outbox; a client that does not (old servers never send it) behaves
+  as before. For an extended hello
   (capabilities / subscriptions / resumeToken present) it also
   carries `resumeToken`, the negotiated `capabilities`, and — when
   subscriptions were piggybacked — `snapshots`, `diffs` (bootSeq
@@ -305,6 +306,7 @@ bulk snapshot substitution.
 | | `snapshots` | iff hello carried `subscriptions` | possibly `[]`; piggyback snapshots in hello order |
 | | `diffs` | only when non-empty | `bootSeq` catchups for piggybacked subscriptions |
 | | `subscriptionErrors` | only when non-empty | per-subscription piggyback failures |
+| | `replayUntilSeq` | resumed welcomes only | highest `seq` the server will actually replay after this welcome (the client's own `lastSeq` when there is nothing to replay); see Resume |
 | | `rev` | negotiated + snapshots/diffs present | highest `rev` among the welcome snapshots **and** diffs |
 | | `edgeSnapshotUrl` | iff an edge publisher/template is configured | sent even to plain old hellos |
 | `snapshot` | `id`, `query`, `args`, `data`, `seq` | always | `args` echoes the subscription args (`{}` default); `data` is the full value (`null` for `undefined`) |
@@ -379,7 +381,7 @@ attempt count reset; the listeners are removed on `close()`.
 | Code | Meaning | Produced when |
 |---|---|---|
 | `unauthorized` | No/invalid token for a server that requires auth. | `auth(token)` returns `null`/`undefined`/`false` or throws (hello, bootstrap 401); also a handler throwing `RestlessError("unauthorized", …)` |
-| `forbidden` | Authenticated, but the handler's `authorize` said no. | `authorize` returns falsy (message `not allowed`), or throws a non-`RestlessError` (message `not allowed`, plus an `errorId`; the original goes to the server's `onHandlerError` hook); a thrown `RestlessError` keeps its own code and message |
+| `forbidden` | Authenticated, but the handler's `authorize` said no. | `authorize` returns falsy (message `not allowed`), or throws a non-`RestlessError` (message `not allowed`, plus an `errorId`; the original goes to the server's `onHandlerError` hook); a thrown `RestlessError` keeps its own code and message; also a resume re-check, `revoke()`, or `authorizeEvery: "publish"` removing a subscription (carries the subscription id, replica must be dropped) |
 | `not_found` | Unknown query/action name, or handler-reported missing entity. | subscribe/piggyback/bootstrap of an unregistered query, action of an unregistered name |
 | `bad_request` | Malformed frame or invalid arguments. | unparseable/invalid frame, frame before hello, duplicate hello, disagreeing resume identifiers, too many piggybacked subscriptions, too many subscriptions in one session (`maxSubscriptionsPerSession`), invalid patch application |
 | `conflict` | Handler-reported state conflict (safe to surface to the user). | handler throws it; also a shared-store idempotency claim still in progress on another node past its deadline |
@@ -437,12 +439,11 @@ which never mutates its input):
   mutated) and a structurally invalid op/path throws
   `bad_request` — a client whose replica cannot apply a diff has
   diverged and must re-subscribe for a fresh snapshot (the
-  reference client does exactly this, without `bootSeq`, and
-  likewise when a diff arrives before any snapshot for that
-  subscription). An empty patch means the recomputed value was
-  identical; the server never sends an empty diff for a normal
-  recomputation (no change = no frame), but an already-current
-  `bootSeq` catchup is an empty-patch `diff`.
+  reference client does exactly this, without `bootSeq`). An
+  empty patch means the recomputed value was identical; the
+  server never sends an empty diff for a normal recomputation
+  (no change = no frame), but an already-current `bootSeq`
+  catchup is an empty-patch `diff`.
 - How the reference differ generates ops (a stranger client only
   needs `applyPatch`, but this pins the shapes it will see):
   deep-equal values produce no ops; two objects emit `delete`s
@@ -482,31 +483,27 @@ by the application.
 ### Ordering guarantees
 
 - Per session, data frames are delivered in `seq` order, with
-  two named exceptions: the `welcome` (whose `seq` is the
+  three named exceptions: the `welcome` (whose `seq` is the
   session maximum) precedes replayed frames with lower `seq`s;
-  and `pong`/`error` carry no `seq` (errors flush the batch
-  queue first, pongs do not). A `bootSeq` catchup `diff` is no
-  exception: it goes through the session's batch queue like any
-  other data frame, so it never overtakes frames already queued
-  for other subscriptions.
+  a `bootSeq` catchup `diff` is sent immediately and can overtake
+  snapshot/ack/diff frames still queued in a batch window (its
+  `seq` is still lower than theirs will be); and `pong`/`error`
+  carry no `seq` (errors flush the batch queue first, pongs do
+  not).
 - Diffs caused by an action precede its `ack` (above).
 - Inside a `batch`, frames are in `seq` order; a coalesced
   subscription keeps the queue position of its first enqueue in
   the window, and its frame is built at flush time from
   last-sent to latest, so intermediate states never appear.
 - A client must apply frames in delivery order, track
-  `lastSeq = max(lastSeq, frame.seq)` (including batch/compressed
-  wrappers and welcome snapshot/diff seqs), and accept a
+  `lastSeq = max(lastSeq, frame.seq)` over applied snapshot/diff/
+  ack frames (including batch/compressed wrappers and welcome
+  snapshot/diff seqs) — but **not** from `welcome.seq` itself on
+  a resumed welcome (see Resume) — and accept a
   `snapshot` for an existing subscription at any time (bulk
   fallback, re-subscribe, resume re-snapshot). The reference
   client drops snapshot/diff/ack frames for unknown ids but
-  still advances `lastSeq` past them. A `diff` for a known
-  subscription that has no server data yet (its snapshot never
-  landed) or whose patch fails to apply is not silently dropped:
-  the reference client marks the subscription not-server-known
-  and re-subscribes it — once per connection, so a burst of
-  unappliable diffs cannot storm re-subscribes — and the fresh
-  snapshot heals the replica.
+  still advances `lastSeq` past them.
 
 ### Cold start
 
@@ -548,15 +545,13 @@ Two mechanisms, usable together:
    it), must be JSON with a `subscriptions` array (400
    otherwise), and `Authorization: Bearer …` takes precedence
    over a body `token`. Subscriptions are evaluated sequentially
-   in request order, are deduplicated by id last-wins (the same
-   as piggyback — a repeated id is evaluated once, with the last
-   entry's query/args), are capped at
+   in request order, are **not** deduplicated by id (duplicate
+   ids each get a snapshot), are capped at
    `maxSubscriptionsPerHello` (default 100; excess entries get a
    per-subscription `bad_request` error), ignore `bootSeq`, and
    create no session or subscription. A malformed entry (no
-   string `id`/`query`) yields an `errors` entry carrying the
-   entry's `id` whenever it has a string `id`; an entry with no
-   string `id` has no `id` to carry. Each snapshot gets its own freshly incremented `rev`;
+   string `id`/`query`) yields an `errors` entry **without** an
+   `id`. Each snapshot gets its own freshly incremented `rev`;
    the response `rev` is their maximum, or 0 when there are
    none. Every response carries `Cache-Control: no-store`,
    `Vary: authorization, accept-encoding`, and CORS headers
@@ -656,21 +651,49 @@ frame-by-frame in `seq` order (never batched; each frame may
 individually be `compressed` if the new hello negotiated it),
 except `snapshot`/`diff` frames for subscriptions that were just
 re-snapshotted or diff-caught-up in the welcome, which are
-withheld because their patch base no longer matches. Acks are
-never withheld. Clients must therefore apply welcome snapshots
-before replayed frames and tolerate replayed `seq`s that are
-`<= welcome.seq`. (The reference client resolves `connect()`,
-re-subscribes unknown subscriptions, and flushes its outbox on
-welcome, i.e. before replay is applied — queued actions can
-reach the server before the client has applied replayed diffs;
-server-side idempotency and diff-before-ack ordering keep this
-safe.) Subscriptions survive a resume, including ones **not**
+withheld because their patch base no longer matches, and except
+frames for subscriptions the resume authorization re-check just
+removed (see below). Acks are never withheld. Clients must
+therefore apply welcome snapshots before replayed frames and
+tolerate replayed `seq`s that are `<= welcome.seq`. The welcome
+carries `replayUntilSeq` (FIX.md item 8): the highest `seq`
+among the frames actually replayed, or the client's own
+`lastSeq` when there is nothing to replay. The reference client
+resolves `connect()` and flushes its outbox only after applying
+frames up to that `seq` — so a queued action never runs against
+a stale local view; when the field is absent (old servers) it
+resolves on welcome as before. It also does **not** advance
+`lastSeq` to `welcome.seq` on a resumed welcome: `lastSeq`
+advances only as frames are actually applied (welcome
+snapshots/diffs, then replay), so a socket lost mid-replay still
+resumes the missing frames on the next hello. Subscriptions
+survive a resume, including ones **not**
 listed in the piggyback — the client must `unsubscribe` any it
 no longer wants. Piggybacked subscriptions that already exist
 unchanged (same query+args, no `bootSeq`) get no snapshot;
 new/changed/`bootSeq` ones are re-evaluated and snapshotted or
 diff-caught-up. If the session is still attached to an older
 open socket, that socket is closed with 4409.
+
+On resume the server re-runs `authorize` for every surviving
+subscription (FIX.md item 4) — local sessions and sessions
+restored from shared stores alike — against the newly
+authenticated user. A failure removes the subscription, sends
+an error frame `forbidden` with the subscription id (after the
+welcome, before the replay), and withholds its replay frames.
+The reference client clears that subscription's replica on a
+`forbidden` error and reports it via `onError`. The same
+re-check runs immediately on an explicit `server.revoke(userId
+| predicate)` call (predicate over `ctx.user`): failures on
+connected sessions are removed and reported at once; failures
+on disconnected sessions are marked and reported (then
+removed) by the resume re-check when the client comes back.
+`revoke()` returns the number of subscriptions revoked. The
+default publish path does **not** re-run `authorize` (once per
+subscription per publish would be too expensive); the opt-in
+server option `authorizeEvery: "publish"` re-runs it on every
+publish/recompute pass instead, removing the subscription with
+a `forbidden` error when it fails.
 
 Resume is a bandwidth optimisation, not a durability guarantee:
 by default sessions live in server memory, expire 10 minutes
@@ -682,10 +705,7 @@ session created on another node can resume by `sessionId`
 `docs/multi-node.md`. `sessionId`/`resumeToken` are bearer
 credentials for the session: whoever presents them (with a
 token that passes `auth`, when configured) takes the session
-over. Note `authorize` is **not** re-run for surviving
-subscriptions on resume or on recomputation — it runs at
-subscribe/piggyback/bootstrap time only, so revoking access
-does not stop diffs to an already-subscribed session.
+over.
 
 ### Idempotency
 
@@ -696,10 +716,11 @@ client's offline outbox safe: an action queued offline, flushed on
 reconnect, and accidentally sent twice still runs once. The dedupe
 scope is **`(userId, action name, idempotencyKey)`**, where
 `userId` is `String(user.id ?? user.sub)` when the authenticated
-user object carries one, and the `sessionId` otherwise — so
-authenticated retries dedupe across sessions/reconnects, while
-anonymous dedupe is per-session and a fresh session re-runs the
-action. Args are **not** part of the scope: reusing a key for the
+user object carries one, and the client's stable `clientId`
+(from `hello.clientId`) otherwise — so anonymous retries dedupe
+across sessions/reconnects, even after a session reset — falling
+back to the `sessionId` only for old clients that send no
+`clientId`. Args are **not** part of the scope: reusing a key for the
 same action name with different args returns the first result,
 which is the caller's bug (reusing it under a different action
 name or user is a different scope). A duplicate that arrives
@@ -741,8 +762,10 @@ anything else rejects `forbidden` with its message.
 Authentication answers "who are you"; authorization is
 per-handler because only the handler knows what the arguments
 mean. `authorize` runs at subscribe, piggyback, bootstrap, and
-action time — not on resume and not on diff recomputation (see
-Resume).
+action time, and is re-run on resume and on `revoke()` (see
+Resume) — and, with the opt-in `authorizeEvery: "publish"`, on
+every publish/recompute pass. It does not run on diff
+recomputation by default.
 
 ### Backpressure
 
@@ -777,8 +800,22 @@ connected) and removes it only when the matching `ack` or
 and re-subscribing, the whole outbox is re-sent in FIFO order
 with the **same frame ids and idempotency keys** — delivery is
 at-least-once and server dedupe (above) makes it effectively
-once. Pending call promises survive disconnects and settle on
-the eventual ack/error; there is no call timeout. With a
+once. The flush waits for two things first (FIX.md items 6
+and 8): on a session reset (a welcome with `resumed: false`
+after a previous session) the `onSessionReset({ previousSessionId,
+newSessionId })` hook runs — awaited up to 10 s (default), then
+the client continues and reports a timeout through `onError` —
+and on a resumed welcome the client waits until it has applied
+frames up to `welcome.replayUntilSeq` (absent on old servers:
+no wait). `connect()` resolves only after the flush. Calls made
+inside the hook can pass `{ bypassOutbox: true }` to send
+immediately, ahead of the not-yet-flushed queue (e.g. re-joining
+a game before queued moves run); when disconnected they queue
+like normal calls, and when already caught up they behave
+identically. A call sent this way stays tracked like any other:
+if its ack has not arrived when the socket drops, it is
+re-sent on reconnect. Pending call promises survive disconnects
+and settle on the eventual ack/error; there is no call timeout. With a
 `storage` adapter the outbox is persisted as a JSON array under
 `storageKey` (default `"restless.outbox"`, removed when empty);
 entries restored from storage after a restart are flushed the
@@ -800,6 +837,26 @@ sent flag are persisted with the entry, so a keyed call restored
 from storage coalesces the same way (it has no live promise, so
 nothing rejects). A coalesced call's optimistic overlay, if any,
 is rolled back when it is superseded.
+
+### Session reset (client)
+
+When a welcome starts a fresh session after a previous one —
+server restart, session expiry — the reference client tells the
+app through `onSessionReset({ previousSessionId, newSessionId })`
+after re-subscribing and before flushing the outbox, so
+session-scoped state (e.g. a game "join") can be re-established
+first. The hook never fires on the first connect. `onStatus`
+reports the transition too: `connecting` when a socket attempt
+starts, `connected` on every welcome (as before), `resumed`
+just before `connected` on a resumed welcome, `reset` just
+before `connected` on a reset welcome, and `disconnected` when
+a welcomed socket goes down. The client sends a stable
+`clientId` in every hello — generated once and kept in the
+`storage` adapter under `clientIdKey` (default
+`"restless.clientId"`, per-instance without storage) — which the
+server uses as the anonymous idempotency scope (see
+Idempotency), so an action queued across a server restart is
+not re-run when the fresh session flushes the outbox.
 
 ### Optimistic updates (client)
 
@@ -830,6 +887,7 @@ behaviour (resume success, coalescing, closes).
 | `resumeBufferSize` | 1000 frames | resume replay window |
 | `sessionTtlMs` | 600000 | how long a disconnected session can resume |
 | `idempotencyCacheSize` | 1000 entries | dedupe window (in-memory) |
+| `authorizeEvery` | _(absent)_ | re-run `authorize` on every publish/recompute pass when `"publish"`; the default publish path never calls it |
 | `maxSubscriptionsPerHello` | 100 | piggyback/bootstrap cap; excess get per-subscription errors |
 | `maxSubscriptionsPerSession` | 100 | live subscriptions per session (subscribe + piggyback); excess get `error(bad_request, "too many subscriptions")` with the subscription id; re-subscribing an existing id does not count |
 | `maxFrameBytes` | 65536 | inbound WebSocket frame cap (ws `maxPayload`); a larger frame closes the socket with 1009, session retained for resume |
