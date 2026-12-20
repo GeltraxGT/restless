@@ -13,9 +13,9 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 |---|------|----------|--------|
 | 1 | Session takeover with only a sessionId | critical | **PR #44**, merge it |
 | 2 | No heartbeat / dead-link detection | critical | **PR #46**, merge it |
-| 3 | No frame-size limit, hello timeout, rate limit, session caps | security | todo |
+| 3 | No frame-size limit, hello timeout, rate limit, session caps | security | **PR (this branch)** |
 | 4 | `authorize` never re-checked (#40.4) | security | decide + todo |
-| 5 | Handler error messages leak to clients (#40.9) | security | todo |
+| 5 | Handler error messages leak to clients (#40.9) | security | **PR (this branch)** |
 | 6 | App not told when its session is new | reliability | todo |
 | 7 | Client advances `lastSeq` past dropped diffs (#40.6) | correctness | todo |
 | 8 | Outbox flushes before replay is applied (#40.3) | correctness | decide + todo |

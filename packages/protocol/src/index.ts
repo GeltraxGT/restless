@@ -31,14 +31,24 @@ export type RestlessErrorCode =
   | "bad_request"
   | "conflict"
   | "internal"
-  | "version";
+  | "version"
+  | "rate_limited";
 
 export class RestlessError extends Error {
   readonly code: RestlessErrorCode;
-  constructor(code: RestlessErrorCode, message: string) {
+  /**
+   * Correlation id for a genericised error (FIX.md item 5): when
+   * the server turns a non-RestlessError throw into a wire error it
+   * attaches the random id it also passed to `onHandlerError`, so
+   * the client can quote it back and the operator can find the
+   * original error in the server logs.
+   */
+  readonly errorId?: string;
+  constructor(code: RestlessErrorCode, message: string, errorId?: string) {
     super(message);
     this.name = "RestlessError";
     this.code = code;
+    if (errorId !== undefined) this.errorId = errorId;
   }
 }
 
@@ -410,6 +420,13 @@ export interface ErrorFrame {
   id?: string;
   code: RestlessErrorCode;
   message: string;
+  /**
+   * Correlation id for a genericised error (FIX.md item 5): present
+   * when the server turned a non-RestlessError throw into this
+   * frame. The original error went to the server's `onHandlerError`
+   * hook under this id; quote it when reporting the failure.
+   */
+  errorId?: string;
 }
 export interface PongFrame {
   type: "pong";
@@ -518,6 +535,7 @@ export function decodeBase64(text: string): Uint8Array {
 
 const ERROR_CODES: ReadonlySet<string> = new Set([
   "unauthorized", "forbidden", "not_found", "bad_request", "conflict", "internal", "version",
+  "rate_limited",
 ]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -652,6 +670,7 @@ export function parseServerFrame(raw: unknown): ServerFrame {
         bad("error needs a known code and a message");
       }
       if (r.id !== undefined && typeof r.id !== "string") bad("error.id must be a string");
+      if (r.errorId !== undefined && typeof r.errorId !== "string") bad("error.errorId must be a string");
       return r as unknown as ErrorFrame;
     }
     case "batch": {

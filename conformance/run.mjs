@@ -85,9 +85,10 @@ if (!externalUrl) {
 /* provide exactly this surface for the vectors to apply)              */
 /* ------------------------------------------------------------------ */
 
-async function startFixture() {
+async function startFixture(serverOptions = {}) {
   const state = { count: 0, items: [] };
   const server = createRestlessServer({
+    ...serverOptions,
     auth: (token) =>
       token === "good-token"
         ? { id: "u1", role: "user" }
@@ -100,6 +101,18 @@ async function startFixture() {
   server.live("secret", () => ({ value: 42 }), {
     authorize: (ctx) => ctx.user.role === "admin",
   });
+  server.live("guarded", () => ({ value: 42 }), {
+    // FIX.md item 5: authorize throws a plain Error whose message
+    // must never reach the wire.
+    authorize: () => {
+      throw new Error("auth db exploded: postgres://admin:s3cret@internal:5432");
+    },
+  });
+  server.live("boomQuery", () => {
+    // FIX.md item 5: live handler throws a plain Error whose
+    // message must never reach the wire.
+    throw new Error("query db exploded: SELECT password FROM users — /var/db/secret.sql");
+  });
   server.action("increment", (actionArgs) => {
     const by = typeof actionArgs?.by === "number" ? actionArgs.by : 1;
     state.count += by;
@@ -108,6 +121,11 @@ async function startFixture() {
   });
   server.action("fail", () => {
     throw new RestlessError("conflict", "fixture failure");
+  });
+  server.action("boom", () => {
+    // FIX.md item 5: action handler throws a plain Error whose
+    // message must never reach the wire.
+    throw new Error("action db exploded: SELECT password FROM users — /var/db/secret.sql");
   });
   const { port } = await server.listen(0, "127.0.0.1");
   return { url: `ws://127.0.0.1:${port}/restless`, close: () => server.close() };
@@ -535,7 +553,7 @@ const failures = [];
 for (const vector of vectors) {
   let fixture;
   try {
-    const url = externalUrl ?? (fixture = await startFixture()).url;
+    const url = externalUrl ?? (fixture = await startFixture(vector.serverOptions ?? {})).url;
     await runVector(vector, url);
     passed++;
     console.log(`  ✓ ${vector.id} — ${vector.title}`);

@@ -53,6 +53,23 @@ Built in:
   drain (or after `coalesceMaxMs`, default 1 s). Past
   `hardBackpressureBytes` (default 16 MiB) the socket is closed
   (1013) and the session retained for resume. No unbounded queues.
+- **Socket limits** — inbound frames are capped at `maxFrameBytes`
+  (default 64 KiB, close 1009); a socket that never sends `hello`
+  is closed after `helloTimeoutMs` (default 10 s, close 4408);
+  actions are limited per session by a token bucket `rateLimit`
+  (default 30/s, burst 60, plus an extra burst for 1 s after
+  `welcome` — over the limit the action never runs and the client
+  gets `rate_limited` with the action id, socket stays open);
+  `maxSubscriptionsPerSession` (default 100) and
+  `maxSessions` / `maxSessionsPerUser` (no cap by default; the
+  oldest disconnected session is evicted first).
+- **Error privacy** — a handler that throws a non-`RestlessError`
+  (action, live query, `authorize`) reaches the client only as
+  `internal` / `internal error` (`forbidden` / `not allowed` for
+  `authorize`) plus a random `errorId`; the original error goes to
+  `onHandlerError(error, ctx, errorId)` (default `console.error`).
+  `RestlessError` messages pass through unchanged. Dev-only
+  `exposeErrors: true` restores the original message on the wire.
 - **Programmatic access** (for bridges): `server.query(name, args, ctx)`,
   `server.runAction(name, args, ctx, idempotencyKey?)` (publishes
   diffs), `hasLive/hasAction/liveNames/actionNames`, and

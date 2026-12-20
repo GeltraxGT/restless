@@ -191,6 +191,12 @@ every fix below documents what the code already does.
 7. **No hello timeout, heartbeat, or max frame size** in the
    reference server (`ws` defaults only) — a slow-loris /
    oversized-frame exposure worth a deliberate limit.
+   *Update (FIX.md items 2–3):* hello timeout (`helloTimeoutMs`,
+   default 10 s → close 4408) and max frame size (`maxFrameBytes`,
+   default 64 KiB → close 1009) are now implemented, with a
+   per-session action rate limit and session/subscription caps;
+   see SPEC.md "Limits and defaults". The heartbeat half of this
+   item is PR #46.
 8. **Bootstrap duplicate subscription ids** each produce a
    snapshot (piggyback dedupes last-wins); a malformed
    bootstrap entry's error has no `id`, so clients cannot
@@ -199,6 +205,14 @@ every fix below documents what the code already does.
    carry their `message` to the wire as `internal` (and
    authorize throws as `forbidden`). The bridge deliberately
    genericises unknown errors; the core protocol does not.
+   *Fixed (FIX.md item 5):* unknown throws now reach the wire
+   only as `internal` / `"internal error"` (authorize throws as
+   `forbidden` / `"not allowed"`), each with a random `errorId`;
+   the original goes to the new `onHandlerError(error, ctx,
+   errorId)` hook (default `console.error`). `RestlessError`
+   messages pass through unchanged. Dev-only `exposeErrors: true`
+   restores the original message on the wire. The core protocol
+   now matches the bridge. See SPEC.md "Error codes".
 10. **`welcome.rev` protocol comment** in
     `packages/protocol/src/index.ts` says "highest rev among
     snapshots"; the code includes diffs. Comment-only fix for a
