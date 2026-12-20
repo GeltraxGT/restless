@@ -443,7 +443,7 @@ interface Subscription {
 
 type BatchEntry =
   | { kind: "sub"; id: string; bytes: number }
-  | { kind: "frame"; frame: SnapshotFrame | AckFrame; bytes: number };
+  | { kind: "frame"; frame: SnapshotFrame | DiffFrame | AckFrame; bytes: number };
 
 interface Session {
   id: string;
@@ -673,6 +673,8 @@ export class RestlessServer {
     const requested = caps.batchWindowMs ?? this.batchWindowMs;
     const compressionEnabled =
       Number.isFinite(this.compressionThresholdBytes) && this.compressionThresholdBytes >= 0;
+    const bulkEnabled =
+      this.bulkSnapshotRatio > 0 && Number.isFinite(this.bulkSnapshotRatio);
     return {
       piggyback: caps.piggyback === true,
       batch,
@@ -680,13 +682,16 @@ export class RestlessServer {
         compressionEnabled && (caps.compression === true || caps.compression === "zlib")
           ? "zlib"
           : null,
-      bulkSnapshot:
-        caps.bulkSnapshot === true &&
-        this.bulkSnapshotRatio > 0 &&
-        Number.isFinite(this.bulkSnapshotRatio),
+      bulkSnapshot: caps.bulkSnapshot === true && bulkEnabled,
       batchWindowMs: batch ? Math.min(Math.max(0, requested), this.maxBatchWindowMs) : 0,
-      compressionThresholdBytes: this.compressionThresholdBytes,
-      bulkSnapshotRatio: this.bulkSnapshotRatio,
+      // A non-finite threshold/ratio (the documented way to disable
+      // the feature, e.g. Infinity) is omitted, not serialised as
+      // null: JSON turns Infinity into null, which would violate
+      // the NegotiatedCapabilities type. Absent means disabled.
+      ...(compressionEnabled
+        ? { compressionThresholdBytes: this.compressionThresholdBytes }
+        : {}),
+      ...(bulkEnabled ? { bulkSnapshotRatio: this.bulkSnapshotRatio } : {}),
     };
   }
 
@@ -1398,8 +1403,8 @@ export class RestlessServer {
     this.afterEnqueue(session);
   }
 
-  /** Queue a snapshot/ack frame, or send it now if not batching. */
-  private enqueueFrame(session: Session, frame: SnapshotFrame | AckFrame): void {
+  /** Queue a snapshot/diff/ack frame, or send it now if not batching. */
+  private enqueueFrame(session: Session, frame: SnapshotFrame | DiffFrame | AckFrame): void {
     const socket = session.socket;
     if (session.negotiated?.batch && socket && socket.readyState === WebSocket.OPEN) {
       const bytes = JSON.stringify(frame).length;
@@ -1691,12 +1696,26 @@ export class RestlessServer {
 
     const response: BootstrapResponse = { type: "bootstrap", rev: 0, snapshots: [], errors: [] };
     const subs = body.subscriptions as PiggybackSubscription[];
-    for (const [index, sub] of subs.entries()) {
-      if (!sub || typeof sub.id !== "string" || typeof sub.query !== "string") {
+    // Dedupe subscription ids last-wins, exactly like piggyback:
+    // a repeated id is evaluated once, with the last entry's
+    // query/args. Entries without a string id cannot be deduped
+    // (or correlated) and error without one.
+    const deduped = new Map<string, PiggybackSubscription>();
+    for (const sub of subs) {
+      if (!sub || typeof sub.id !== "string") {
         response.errors.push({ type: "error", code: "bad_request", message: "subscription needs string id and query" });
         continue;
       }
-      if (index >= this.maxSubscriptionsPerHello) {
+      deduped.set(sub.id, sub);
+    }
+    let index = 0;
+    for (const sub of deduped.values()) {
+      index++;
+      if (typeof sub.query !== "string") {
+        response.errors.push({ type: "error", id: sub.id, code: "bad_request", message: "subscription needs string id and query" });
+        continue;
+      }
+      if (index > this.maxSubscriptionsPerHello) {
         response.errors.push({ type: "error", id: sub.id, code: "bad_request", message: "too many subscriptions" });
         continue;
       }
@@ -2305,12 +2324,13 @@ export class RestlessServer {
           const frameOut: DiffFrame = {
             type: "diff",
             id: frame.id,
-            seq: 0, // stamped below (seq + rev when negotiated)
+            seq: 0, // stamped at send/flush time
             patch: diff(clone(variant.history.get(frame.bootSeq)), clone(data)),
           };
-          this.stamp(session, frameOut);
-          this.bufferFrame(session, frameOut);
-          this.sendRaw(session, frameOut);
+          // Through the batch queue like every other data frame, so
+          // delivery order equals seq order (a catchup must not
+          // overtake frames already queued for other subscriptions).
+          this.enqueueFrame(session, frameOut);
           return;
         }
         const snapshot: SnapshotFrame = {
@@ -2329,7 +2349,9 @@ export class RestlessServer {
         session.batchQueue = session.batchQueue.filter((entry) => {
           const drop =
             (entry.kind === "sub" && entry.id === frame.id) ||
-            (entry.kind === "frame" && entry.frame.type === "snapshot" && entry.frame.id === frame.id);
+            (entry.kind === "frame" &&
+              (entry.frame.type === "snapshot" || entry.frame.type === "diff") &&
+              entry.frame.id === frame.id);
           if (drop) session.batchBytes -= entry.bytes;
           return !drop;
         });

@@ -46,10 +46,14 @@ every fix below documents what the code already does.
    be the number `1` (`"1"` is `bad_request`, not `version`).
 5. **Capability negotiation table**, including: piggybacked
    subscriptions are processed whether or not
-   `capabilities.piggyback` is true; `compression: true` is
-   accepted as well as `"zlib"`; batch window clamping; the
-   seven always-present negotiated fields; `rev` only on
-   negotiated sessions (the counter still advances for everyone).
+   `capabilities.piggyback` is true (the flag is advisory only —
+   blessed as intentional, FIX.md item 12); `compression: true` is
+   accepted as well as `"zlib"`; batch window clamping; the five
+   always-present negotiated fields plus `compressionThresholdBytes`
+   / `bulkSnapshotRatio`, present only when the feature is enabled
+   and absent (never `null`) when disabled (FIX.md item 10);
+   `rev` only on negotiated sessions (the counter still advances
+   for everyone).
 6. **Connection state machine + close-code table** (4406/4401/
    4400/4409/1013/1001/1000 with reasons), client fatal-vs-retry
    rule, reconnect backoff (250 ms → 5 s, no jitter), no hello
@@ -59,8 +63,10 @@ every fix below documents what the code already does.
 7. **Ordering guarantees**, including diffs-before-ack (SPEC
    previously said not to assume ack last), batch queue-position
    coalescing, errors flushing the batch queue, and the two
-   seq-order exceptions (welcome-before-replay, `bootSeq` diff
-   overtaking a queued batch) plus pong overtaking batches.
+   seq-order exceptions (welcome-before-replay, plus pong
+   overtaking batches) — a `bootSeq` catchup diff no longer
+   overtakes the queue: it goes through the session batch queue
+   like any other data frame (FIX.md item 9).
 8. **Patch format exactness**: intermediate path segments must
    exist, `set` at `index === length` appends, root delete is
    invalid, splice `deleteCount` clamps, numeric segment into an
@@ -68,7 +74,9 @@ every fix below documents what the code already does.
    `bootSeq` catchup, and the differ's generation rules
    (prefix/suffix trim, same-length elementwise, single splice,
    object delete-then-set order). Diverged-replica recovery
-   (re-subscribe) is now stated.
+   (re-subscribe) is now stated, including the no-snapshot-yet
+   case: a diff for a known subscription with no server data
+   re-subscribes it once per connection (FIX.md item 7).
 9. **Idempotency scope and lifecycle**: scope is
    `(user.id ?? user.sub ?? sessionId, action name, key)`, args
    not included, in-flight duplicates wait, failures not
@@ -93,8 +101,10 @@ every fix below documents what the code already does.
     overlay mechanics (authoritative state underneath, compose
     order, emit suppression) likewise.
 13. **HTTP bootstrap wire**: exact path/methods/statuses, 64 KiB
-    cap, Bearer-over-body precedence, no id dedupe, malformed
-    entry error without id, `bootSeq` ignored, per-snapshot
+    cap, Bearer-over-body precedence, duplicate ids deduped
+    last-wins (same as piggyback), malformed entry error carrying
+    the entry's `id` whenever it has a string id (FIX.md item 11),
+    `bootSeq` ignored, per-snapshot
     rev, error shape, CORS/Vary/no-store headers, br/gzip
     negotiation with q-values and 406, and that HTTP br/gzip is
     unrelated to the WebSocket zlib `compressed` frame (whose
@@ -158,6 +168,10 @@ every fix below documents what the code already does.
    `"compressionThresholdBytes": null` / `"bulkSnapshotRatio":
    null`, violating the `NegotiatedCapabilities` type and the
    field table. Suggest clamping/omitting or echoing a sentinel.
+   **Fixed (FIX.md item 10):** the server omits a non-finite
+   threshold/ratio field instead of serialising `null`; the
+   type marks both optional, SPEC.md says absent means disabled,
+   and a conformance vector pins it.
 2. **`bootSeq` catchup diff bypasses the batch queue.** On a
    batching session, a subscribe-with-`bootSeq` diff is sent
    immediately, overtaking earlier queued snapshot/ack/diff
@@ -167,6 +181,9 @@ every fix below documents what the code already does.
    subscriptions. Harmless for the same subscription (its base
    is the boot snapshot), surprising in general. `pong`
    similarly overtakes queued batches (harmless, no seq).
+   **Fixed (FIX.md item 9):** the catchup diff now goes through
+   the session batch queue like every other data frame; SPEC.md
+   no longer lists it as an ordering exception.
 3. **Reference client resolves `connect()` and flushes its
    outbox on `welcome`, before replay is applied.** Queued
    actions can execute before the client has applied replayed
@@ -183,11 +200,20 @@ every fix below documents what the code already does.
    establishes `hello.subscriptions` even when
    `capabilities.piggyback` is false/absent. Documented as-is;
    either enforce or bless.
+   **Blessed (FIX.md item 12):** the current behaviour is
+   intentional — the flag only signals client support, and
+   enforcing it would break old clients. SPEC.md says so in the
+   capability table and the Cold-start section.
 6. **Client drops diffs for unknown/no-data subscriptions but
    still advances `lastSeq`**, so a diverged replica cannot
    recover via resume (the gap is recorded as applied); only a
    fresh subscribe heals it. The applyPatch-failure path does
    re-subscribe; the no-server-data path does not.
+   **Fixed (FIX.md item 7):** the no-server-data path now uses
+   the same recovery as the applyPatch-failure path — mark the
+   subscription not-server-known and re-subscribe it, debounced
+   to once per connection. Unknown ids are still dropped (with
+   `lastSeq` advancing, as SPEC.md states).
 7. **No hello timeout or max frame size** in the reference server
    (`ws` defaults only) — a slow-loris / oversized-frame exposure
    worth a deliberate limit.
@@ -201,6 +227,9 @@ every fix below documents what the code already does.
    snapshot (piggyback dedupes last-wins); a malformed
    bootstrap entry's error has no `id`, so clients cannot
    correlate it. Inconsistent with piggyback semantics.
+   **Fixed (FIX.md item 11):** bootstrap now dedupes ids
+   last-wins like piggyback, and a malformed entry's error
+   carries the entry's `id` whenever it has a string id.
 9. **Error message leakage**: non-`RestlessError` handler throws
    carry their `message` to the wire as `internal` (and
    authorize throws as `forbidden`). The bridge deliberately
@@ -217,6 +246,8 @@ every fix below documents what the code already does.
     `packages/protocol/src/index.ts` says "highest rev among
     snapshots"; the code includes diffs. Comment-only fix for a
     code PR (out of scope here: SPEC.md + this file only).
+    **Fixed (FIX.md item 17):** the comment now says it is the
+    max rev over piggybacked snapshots and diffs.
 
 ## Unclear / owner calls
 

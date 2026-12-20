@@ -238,6 +238,13 @@ interface Subscription {
   hasData: boolean;
   /** True once a subscribe frame has been sent for the current session. */
   serverKnown: boolean;
+  /**
+   * A diverged-replica re-subscribe is already in flight for this
+   * subscription (see recoverDiverged): one per connection, so a
+   * burst of unappliable diffs cannot storm re-subscribes. Cleared
+   * when the fresh snapshot lands, or when the session resets.
+   */
+  resubscribePending: boolean;
   overlays: Map<string, (draft: never) => unknown>;
   error: RestlessError | null;
   /** Highest rev applied to the authoritative replica. */
@@ -853,7 +860,10 @@ export class RestlessClient {
           // Fresh session: server has no subscriptions for us,
           // except any piggybacked ones snapshotted below.
           this.lastSeq = frame.seq;
-          for (const sub of this.subscriptions.values()) sub.serverKnown = false;
+          for (const sub of this.subscriptions.values()) {
+            sub.serverKnown = false;
+            sub.resubscribePending = false;
+          }
         } else {
           this.lastSeq = Math.max(this.lastSeq, frame.seq);
         }
@@ -916,16 +926,22 @@ export class RestlessClient {
       case "diff": {
         this.lastSeq = Math.max(this.lastSeq, frame.seq);
         const sub = this.subscriptions.get(frame.id);
-        if (!sub || !sub.hasServerData) return;
+        if (!sub) return; // unknown id: dropped, seq still advances
+        if (!sub.hasServerData) {
+          // The snapshot never landed (dropped in transit), so this
+          // diff has no base to apply to. Re-subscribe for a fresh
+          // snapshot instead of silently dropping it while advancing
+          // lastSeq — resume could never heal that replica.
+          this.recoverDiverged(sub);
+          return;
+        }
         const before = sub.serverData;
         try {
           sub.serverData = applyPatch(sub.serverData, frame.patch);
         } catch {
           // Replica diverged (shouldn't happen with seq-ordered
           // delivery): force a fresh snapshot (no bootSeq this time).
-          sub.bootPendingCatchup = false;
-          sub.serverKnown = false;
-          if (this.connected) this.sendSubscribe(sub);
+          this.recoverDiverged(sub);
           return;
         }
         if (frame.rev !== undefined) sub.appliedRev = Math.max(sub.appliedRev, frame.rev);
@@ -1000,6 +1016,23 @@ export class RestlessClient {
     }
   }
 
+  /**
+   * A subscription whose replica cannot apply a diff (no snapshot
+   * yet, or the patch fails): mark it not-server-known and
+   * re-subscribe for a fresh snapshot. Debounced to one
+   * re-subscribe per connection — while one is in flight, further
+   * unappliable diffs for the same subscription are dropped
+   * without another subscribe. The flag clears when the fresh
+   * snapshot lands (applySnapshot) or the session resets.
+   */
+  private recoverDiverged(sub: Subscription): void {
+    if (sub.resubscribePending) return;
+    sub.resubscribePending = true;
+    sub.bootPendingCatchup = false;
+    sub.serverKnown = false;
+    if (this.connected) this.sendSubscribe(sub);
+  }
+
   private applySnapshot(
     sub: Subscription,
     data: unknown,
@@ -1008,6 +1041,7 @@ export class RestlessClient {
   ): void {
     sub.serverData = clone(data);
     sub.hasServerData = true;
+    sub.resubscribePending = false;
     sub.bootPendingCatchup = false;
     if (rev !== undefined) sub.appliedRev = Math.max(sub.appliedRev, rev);
     sub.error = null;
@@ -1075,6 +1109,7 @@ export class RestlessClient {
       data: undefined,
       hasData: false,
       serverKnown: false,
+      resubscribePending: false,
       overlays: new Map(),
       error: null,
       appliedRev: 0,

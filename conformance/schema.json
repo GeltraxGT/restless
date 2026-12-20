@@ -173,7 +173,7 @@
           "type": "string"
         },
         "serverOptions": {
-          "description": "Options passed to createRestlessServer for this vector's fixture (reference fixture only; ignored with --url).",
+          "description": "Options passed to createRestlessServer for this vector's fixture (reference fixture only; ignored with --url). JSON has no Infinity, so the string \"Infinity\" means the number Infinity.",
           "type": "object"
         },
         "spec": {
