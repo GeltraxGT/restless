@@ -126,6 +126,60 @@
       "title": "Hello with capabilities negotiates and returns a resumeToken"
     },
     {
+      "id": "handshake-infinite-thresholds-omit-capability-fields",
+      "serverOptions": {
+        "bulkSnapshotRatio": "Infinity",
+        "compressionThresholdBytes": "Infinity"
+      },
+      "spec": "SPEC.md: Capability negotiation",
+      "steps": [
+        {
+          "connect": "c1"
+        },
+        {
+          "send": {
+            "conn": "c1",
+            "frame": {
+              "capabilities": {
+                "batch": true,
+                "bulkSnapshot": true,
+                "compression": "zlib",
+                "piggyback": true
+              },
+              "protocol": 1,
+              "token": "good-token",
+              "type": "hello"
+            }
+          }
+        },
+        {
+          "expect": {
+            "conn": "c1",
+            "frame": {
+              "capabilities": {
+                "batch": true,
+                "batchWindowMs": {
+                  "$type": "number"
+                },
+                "bulkSnapshot": false,
+                "bulkSnapshotRatio": {
+                  "$absent": true
+                },
+                "compression": null,
+                "compressionThresholdBytes": {
+                  "$absent": true
+                },
+                "piggyback": true
+              },
+              "resumed": false,
+              "type": "welcome"
+            }
+          }
+        }
+      ],
+      "title": "Infinity thresholds are omitted from welcome.capabilities, not null"
+    },
+    {
       "id": "auth-ok",
       "spec": "SPEC.md: Auth and authorization",
       "steps": [
