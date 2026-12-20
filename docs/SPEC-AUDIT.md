@@ -214,9 +214,10 @@ every fix below documents what the code already does.
    subscription not-server-known and re-subscribe it, debounced
    to once per connection. Unknown ids are still dropped (with
    `lastSeq` advancing, as SPEC.md states).
-7. **No hello timeout, heartbeat, or max frame size** in the
-   reference server (`ws` defaults only) — a slow-loris /
-   oversized-frame exposure worth a deliberate limit.
+7. **No hello timeout or max frame size** in the reference server
+   (`ws` defaults only) — a slow-loris / oversized-frame exposure
+   worth a deliberate limit. (Heartbeat: fixed, see SPEC.md
+   "Liveness".)
 8. **Bootstrap duplicate subscription ids** each produce a
    snapshot (piggyback dedupes last-wins); a malformed
    bootstrap entry's error has no `id`, so clients cannot
