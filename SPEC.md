@@ -336,8 +336,15 @@ Close codes a client can observe:
 
 The reference client treats a pre-welcome `unauthorized`/`version`
 error as fatal (no reconnect); every other close — including
-4409 and 1013 — reconnects with backoff (250 ms doubling to a
-5 s cap, no jitter, unlimited attempts by default) and resumes.
+4409 and 1013 — reconnects with full-jitter backoff and resumes:
+attempt *n* waits `random() * min(maxDelayMs, initialDelayMs * 2^n)`
+(250 ms doubling to a 5 s cap, unlimited attempts by default), so
+clients of a restarted node spread out instead of retrying in
+lockstep. `reconnect.random` injects the random source (tests use a
+deterministic one). In browsers the client also listens for
+`online`/`offline`: `offline` pauses reconnect attempts (no timer
+runs while offline) and `online` reconnects immediately with the
+attempt count reset; the listeners are removed on `close()`.
 
 ### Error codes
 
@@ -350,6 +357,7 @@ error as fatal (no reconnect); every other close — including
 | `conflict` | Handler-reported state conflict (safe to surface to the user). | handler throws it; also a shared-store idempotency claim still in progress on another node past its deadline |
 | `version` | Protocol version mismatch in `hello`. | `hello.protocol !== 1`; socket then closes 4406 |
 | `internal` | Anything else; message is not guaranteed stable. | an action/live handler throws a non-`RestlessError` (its `message` is carried on the wire) |
+| `superseded` | Client-local: an unsent outbox call replaced by a newer call with the same `coalesceKey`. | never sent by the server; the reference client rejects the replaced call's promise with it (see Offline outbox) |
 
 A failing **live query during recomputation** (after subscribe)
 produces no frame at all: the subscription keeps its last sent
@@ -740,6 +748,20 @@ same way, their acks silently clear them, and their errors
 surface via `onError` since no promise is waiting. `close()`
 rejects pending promises but leaves the persisted outbox intact
 for the next client instance.
+
+**"Latest wins" (`coalesceKey`).** `call(name, args, { coalesceKey })`
+marks the entry with a key. While that entry sits *unsent* in the
+outbox, a newer call with the same key replaces it in place — same
+position in the queue, same frame id, but the newer args and a new
+idempotency key — and the old call's promise rejects with
+`RestlessError("superseded")`. Once a call has been sent (including
+a flush after reconnect), it is never replaced: a newer call with
+the same key queues as a separate entry. Unkeyed calls never
+coalesce, and coalescing never reorders the queue. The key and the
+sent flag are persisted with the entry, so a keyed call restored
+from storage coalesces the same way (it has no live promise, so
+nothing rejects). A coalesced call's optimistic overlay, if any,
+is rolled back when it is superseded.
 
 ### Optimistic updates (client)
 
