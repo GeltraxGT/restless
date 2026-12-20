@@ -238,7 +238,12 @@ test("outbox restored from storage by a new client instance flushes on connect",
 test("resume replay: missed diffs replayed in order, no fresh snapshot needed", async () => {
   const { server, state } = makeServer();
   const url = await start(server);
-  const c = client(url, { reconnect: { initialDelayMs: 500, maxDelayMs: 500 } });
+  // random: () => 1 → the reconnect delay is the full 500 ms cap, so
+  // both publishes below happen while disconnected and are replayed
+  // frame-by-frame. With Math.random the jitter could reconnect before
+  // the publishes, and the live path legitimately coalesces them into
+  // one diff via the server's batch window (seen [0,2], not [0,1,2]).
+  const c = client(url, { reconnect: { initialDelayMs: 500, maxDelayMs: 500, random: () => 1 } });
   try {
     await c.connect();
     const seenLengths: number[] = [];
