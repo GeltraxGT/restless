@@ -14,11 +14,11 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 | 1 | Session takeover with only a sessionId | critical | **merged** (PR #44, `ff5e345`) |
 | 2 | No heartbeat / dead-link detection | critical | **PR #46**, merge it |
 | 3 | No frame-size limit, hello timeout, rate limit, session caps | security | **PR (this branch)** |
-| 4 | `authorize` never re-checked (#40.4) | security | **done in PR #TBD** |
+| 4 | `authorize` never re-checked (#40.4) | security | **done in PR #57** |
 | 5 | Handler error messages leak to clients (#40.9) | security | **PR (this branch)** |
-| 6 | App not told when its session is new | reliability | **done in PR #TBD** |
+| 6 | App not told when its session is new | reliability | **done in PR #57** |
 | 7 | Client advances `lastSeq` past dropped diffs (#40.6) | correctness | todo |
-| 8 | Outbox flushes before replay is applied (#40.3) | correctness | **done in PR #TBD** (option (b)) |
+| 8 | Outbox flushes before replay is applied (#40.3) | correctness | **done in PR #57** (option (b)) |
 | 9 | `bootSeq` catchup diff jumps the batch queue (#40.2) | correctness | todo |
 | 10 | `Infinity` serialises as `null` in capabilities (#40.1) | bug | todo |
 | 11 | Bootstrap duplicate ids / error without id (#40.8) | bug | todo |
@@ -83,7 +83,7 @@ across resume and every publish, for as long as the session lives.
 
 > **Prompt:** In restless, re-run `authorize` for every surviving subscription when a session resumes (local or from stores); failures send an error frame `forbidden` with the subscription id and remove the subscription. Add `server.revoke(match)` (a userId or a predicate over ctx.user) that re-checks matching live subscriptions right away, and an opt-in `authorizeEvery: "publish"`. In the client, a `forbidden` error for a subscription clears its replica and reports it through the subscription and onError. Tests: revoke mid-stream stops diffs; resume after revocation gets forbidden; the default publish path does not call authorize. Update SPEC.md and docs/SPEC-AUDIT.md item 4.
 
-**Done in PR #TBD:** implemented as specified. Decision (as recommended): no
+**Done in PR #57:** implemented as specified. Decision (as recommended): no
 re-check on every publish by default — resume + explicit `revoke()` +
 opt-in `authorizeEvery: "publish"` only. A `revoke()` on a disconnected
 session marks the subscription and the resume re-check reports it
@@ -120,7 +120,7 @@ Measured: `onStatus` only shows `connected→disconnected→connected`.
 
 > **Prompt:** In the restless client, add `onSessionReset({ previousSessionId, newSessionId })`, fired when a welcome has `resumed:false` after a previous session. Resubscribe first, await the hook (max 10s, then continue and report through onError), then flush the outbox. Add `call(..., { bypassOutbox: true })`. Widen `onStatus` to `connecting|connected|resumed|reset|disconnected`, backward compatible. Add a stable `clientId` (storage adapter) sent in hello, and have the server use it for the idempotency scope when there is no user id. Tests: server restart → hook fires once and queued actions flush after it; an anonymous action queued across a restart is applied exactly once; the first connect does not fire. Update SPEC.md.
 
-**Done in PR #TBD:** implemented as specified. `onStatus` stays backward
+**Done in PR #57:** implemented as specified. `onStatus` stays backward
 compatible: `connected` still fires on every welcome, with `resumed` /
 `reset` fired just before it on those welcomes, and `connecting` on each
 socket attempt. While the reset hook / replay gate is pending, normal
@@ -153,7 +153,7 @@ measure it with `bench:lownet`.
 
 > **Prompt:** In restless, add `replayUntilSeq` to a resumed welcome (the highest seq the server will replay; additive field). The client resolves connect() and flushes the outbox only after applying frames up to that seq (or immediately when absent, for old servers). Tests: actions queued offline are sent after replayed diffs are applied; old-server compatibility. Update SPEC.md resume section and SPEC-AUDIT item 3; add a conformance vector.
 
-**Decision: option (b), done in PR #TBD.** `replayUntilSeq` is the highest
+**Decision: option (b), done in PR #57.** `replayUntilSeq` is the highest
 seq among the frames the server actually replays (withheld frames for
 re-snapshotted / revoked subscriptions excluded), or the client's own
 `lastSeq` when there is nothing to replay. The client also no longer
