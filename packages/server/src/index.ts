@@ -277,6 +277,13 @@ export interface RestlessServerOptions {
   batchWindowMs?: number;
   /** Cap for client-requested batch windows. Default 50. */
   maxBatchWindowMs?: number;
+  /**
+   * WebSocket-level keep-alive. Every `heartbeatMs` the server sends a
+   * ws ping; a socket that has not answered the previous ping is
+   * terminated (its session stays resumable). Detects dead links
+   * (Wi-Fi gone, no FIN) within ~2 intervals. Default 15000; 0 = off.
+   */
+  heartbeatMs?: number;
   /** Flush a batch early at this many queued frames. Default 100. */
   maxBatchFrames?: number;
   /** Flush a batch early at ~this many queued bytes. Default 256 KiB. */
@@ -459,6 +466,7 @@ export class RestlessServer {
   private readonly idempotencyCacheSize: number;
   private readonly sessionTtlMs: number;
   private readonly allowLegacyIdResume: boolean;
+  private readonly heartbeatMs: number;
   private readonly backpressureBytes: number;
   private readonly hardBackpressureBytes: number;
   private readonly coalesceMaxMs: number;
@@ -502,6 +510,7 @@ export class RestlessServer {
     this.idempotencyCacheSize = options.idempotencyCacheSize ?? 1000;
     this.sessionTtlMs = options.sessionTtlMs ?? 10 * 60 * 1000;
     this.allowLegacyIdResume = options.allowLegacyIdResume ?? false;
+    this.heartbeatMs = options.heartbeatMs ?? 15_000;
     this.backpressureBytes = options.backpressureBytes ?? 1024 * 1024;
     this.hardBackpressureBytes = options.hardBackpressureBytes ?? 16 * 1024 * 1024;
     this.coalesceMaxMs = options.coalesceMaxMs ?? 1000;
@@ -1549,6 +1558,24 @@ export class RestlessServer {
       }
     });
     socket.on("error", () => { /* close follows */ });
+
+    if (this.heartbeatMs > 0) {
+      let alive = true;
+      socket.on("pong", () => { alive = true; });
+      // Any client frame also proves the link is up.
+      socket.on("message", () => { alive = true; });
+      const timer = setInterval(() => {
+        if (!alive) {
+          // Dead link: no FIN will ever arrive, so don't wait for one.
+          socket.terminate();
+          return;
+        }
+        alive = false;
+        try { socket.ping(); } catch { /* close follows */ }
+      }, this.heartbeatMs);
+      timer.unref?.();
+      socket.on("close", () => clearInterval(timer));
+    }
   }
 
   private async handleHello(

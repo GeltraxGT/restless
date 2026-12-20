@@ -11,7 +11,7 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 
 | # | Item | Severity | Status |
 |---|------|----------|--------|
-| 1 | Session takeover with only a sessionId | critical | **PR #44**, merge it |
+| 1 | Session takeover with only a sessionId | critical | **merged** (PR #44, `ff5e345`) |
 | 2 | No heartbeat / dead-link detection | critical | **PR #46**, merge it |
 | 3 | No frame-size limit, hello timeout, rate limit, session caps | security | todo |
 | 4 | `authorize` never re-checked (#40.4) | security | decide + todo |
@@ -23,8 +23,8 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 | 10 | `Infinity` serialises as `null` in capabilities (#40.1) | bug | todo |
 | 11 | Bootstrap duplicate ids / error without id (#40.8) | bug | todo |
 | 12 | Piggyback flag ignored (#40.5) | spec | decide |
-| 13 | Outbox replays every stale action (no "latest wins") | network UX | **done — PR #50** |
-| 14 | Reconnect backoff has no jitter; ignores `online` | network UX | **done — PR #50** |
+| 13 | Outbox replays every stale action (no "latest wins") | network UX | **done in `fix/outbox-coalesce-jitter`** (PR #TBD) |
+| 14 | Reconnect backoff has no jitter; ignores `online` | network UX | **done in `fix/outbox-coalesce-jitter`** (PR #TBD) |
 | 15 | Sync compression blocks the event loop | scale | todo |
 | 16 | Live query recomputed per subscriber | scale | todo |
 | 17 | `welcome.rev` comment wrong (#40.10) | docs | todo |
@@ -38,7 +38,7 @@ vectors also cite it.
 
 ## 1. Session takeover: PR #44
 A `hello` with only `sessionId` resumed that session and replaced its user. Now a resume requires
-`resumeToken` and the same user. **Action:** review and merge #44.
+`resumeToken` and the same user. **Status:** merged as PR #44 (`ff5e345`, 2026-12-20).
 
 ## 2. Heartbeat: PR #46
 Dead links (no FIN) were never noticed. Now the server sends ws pings and terminates dead
