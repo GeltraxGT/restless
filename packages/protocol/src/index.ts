@@ -298,8 +298,18 @@ export interface NegotiatedCapabilities {
   bulkSnapshot: boolean;
   /** Effective coalescing window in ms (0 = same-turn coalescing). */
   batchWindowMs: number;
-  compressionThresholdBytes: number;
-  bulkSnapshotRatio: number;
+  /**
+   * Server compression threshold in bytes. Absent when compression
+   * is disabled (a non-finite or negative server value): a missing
+   * field means disabled, never `null` (JSON cannot carry Infinity).
+   */
+  compressionThresholdBytes?: number;
+  /**
+   * Server bulk-snapshot ratio. Absent when bulk substitution is
+   * disabled (a non-finite or non-positive server value): a missing
+   * field means disabled, never `null`.
+   */
+  bulkSnapshotRatio?: number;
 }
 
 export interface HelloFrame {
@@ -370,7 +380,7 @@ export interface WelcomeFrame {
   diffs?: DiffFrame[];
   /** Per-subscription failures for piggybacked subscriptions. */
   subscriptionErrors?: ErrorFrame[];
-  /** Highest `rev` among `snapshots`, when negotiated. */
+  /** Highest `rev` among the piggybacked `snapshots` and `diffs` in this welcome, when negotiated. */
   rev?: number;
   /**
    * Additive (fix 4): edge snapshot URL template for public queries,

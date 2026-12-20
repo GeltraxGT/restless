@@ -85,8 +85,14 @@ if (!externalUrl) {
 /* provide exactly this surface for the vectors to apply)              */
 /* ------------------------------------------------------------------ */
 
-async function startFixture() {
+async function startFixture(serverOptions = {}) {
   const state = { count: 0, items: [] };
+  // Vectors are JSON, so non-finite numbers arrive as the string
+  // "Infinity" (there is no JSON Infinity); convert them back.
+  const options = {};
+  for (const [key, value] of Object.entries(serverOptions)) {
+    options[key] = value === "Infinity" ? Infinity : value;
+  }
   const server = createRestlessServer({
     auth: (token) =>
       token === "good-token"
@@ -94,6 +100,7 @@ async function startFixture() {
         : token === "admin-token"
           ? { id: "root", role: "admin" }
           : null,
+    ...options,
   });
   server.live("counter", () => ({ count: state.count, items: [...state.items] }));
   server.live("whoami", (_args, ctx) => ({ user: ctx.user.id }));
@@ -533,9 +540,14 @@ console.log(
 let passed = 0;
 const failures = [];
 for (const vector of vectors) {
+  if (externalUrl && vector.serverOptions) {
+    // The runner cannot configure an external server's options.
+    console.log(`  ○ ${vector.id} — ${vector.title} (skipped: needs fixture serverOptions)`);
+    continue;
+  }
   let fixture;
   try {
-    const url = externalUrl ?? (fixture = await startFixture()).url;
+    const url = externalUrl ?? (fixture = await startFixture(vector.serverOptions ?? {})).url;
     await runVector(vector, url);
     passed++;
     console.log(`  ✓ ${vector.id} — ${vector.title}`);

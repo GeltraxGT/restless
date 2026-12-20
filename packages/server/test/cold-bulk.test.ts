@@ -418,6 +418,53 @@ test("bootstrap: HTTP snapshots with rev, per-sub errors, auth, gzip", async () 
   });
 });
 
+test("bootstrap: duplicate ids dedupe last-wins; malformed entries carry their id", async () => {
+  const { server, state } = boardServer();
+  await withServer(server, async (_url, port) => {
+    const post = (body: unknown) =>
+      new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const req = request(
+          {
+            host: "127.0.0.1", port, path: "/restless/bootstrap", method: "POST",
+            headers: { "content-type": "application/json" },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(c as Buffer));
+            res.on("end", () =>
+              resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify(body));
+      });
+
+    const res = await post({
+      token: "good",
+      subscriptions: [
+        { id: "s1", query: "tasks", args: {} },
+        { id: "s1", query: "me", args: {} }, // last wins: "me", not "tasks"
+        { id: "s2", args: {} }, // malformed, but has a string id
+        { query: "tasks", args: {} }, // malformed, no id at all
+      ],
+    });
+    assert.strictEqual(res.status, 200);
+    const body = JSON.parse(res.text) as {
+      snapshots: { id: string; query: string; data: unknown }[];
+      errors: { id?: string; code: string }[];
+    };
+    assert.strictEqual(body.snapshots.length, 1, "duplicate id evaluated once");
+    assert.strictEqual(body.snapshots[0].id, "s1");
+    assert.strictEqual(body.snapshots[0].query, "me");
+    assert.deepStrictEqual(body.snapshots[0].data, state.me);
+    assert.deepStrictEqual(
+      body.errors.map((e) => [e.id, e.code]),
+      [[undefined, "bad_request"], ["s2", "bad_request"]],
+    );
+  });
+});
+
 test("bootstrap: br/gzip negotiation honours q-values (issue #28)", async () => {
   const { server } = boardServer({ compressionThresholdBytes: 64 });
   server.live("big", () => ({ rows: Array.from({ length: 100 }, (_, i) => `row ${i} ${"x".repeat(40)}`) }));

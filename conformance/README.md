@@ -86,6 +86,12 @@ of steps over named raw connections:
 | `assertPatch` | Apply the captured `patch` to the captured `from` document (patch semantics from `SPEC.md`, implemented in the runner) and assert the result deep-equals `to`. |
 | `sleepMs` | Wait. |
 
+A vector may also carry a top-level `serverOptions` object, passed to
+`createRestlessServer` for that vector's fixture (the reference runner
+only; with `--url` such vectors are skipped, since the runner cannot
+configure an external server). JSON has no `Infinity`, so the string
+`"Infinity"` in `serverOptions` means the number `Infinity`.
+
 ### Matchers
 
 Dynamic fields (session ids, sequence numbers) are matched with
@@ -117,7 +123,8 @@ frame, so one frame can both capture and reference (e.g.
 
 ## Coverage
 
-20 vectors: plain and capability-negotiated handshake, auth ok / bad
+21 vectors: plain and capability-negotiated handshake, Infinity
+thresholds omitted from `welcome.capabilities`, auth ok / bad
 token / missing token, version mismatch, frame-before-hello,
 subscribe → snapshot, unknown query, forbidden query, piggybacked
 hello snapshot, diff apply (mutation from a second connection),

@@ -100,6 +100,12 @@ the server is the authority and diffs flow one way.
   still resume. If both identifiers are sent they must agree.
   Duplicate subscription ids: last wins. Servers cap the count
   (default 100); excess subscriptions get per-subscription errors.
+  The `piggyback` capability flag is advisory only: the server
+  honours `hello.subscriptions` whether or not the client set
+  `capabilities.piggyback` — the flag only signals client support.
+  This is intentional, not a bug: enforcing it would break older
+  clients that piggyback without advertising, and honouring the
+  subscriptions is harmless.
   A piggybacked subscription may carry `bootSeq` (fix 4): when the
   query is public and the server still holds that edge state, the
   welcome answers with a diff in `welcome.diffs` instead of a full
@@ -171,19 +177,21 @@ close-code table below close the socket.
 
 | `hello.capabilities` field | Type | Negotiated result in `welcome.capabilities` |
 |---|---|---|
-| `piggyback` | boolean | echoed as `piggyback` — note the server processes `hello.subscriptions` **whether or not** this is `true`; the flag only advertises client support |
+| `piggyback` | boolean | echoed as `piggyback` — note the server processes `hello.subscriptions` **whether or not** this is `true`; the flag only advertises client support (see Cold start, below — this is intentional) |
 | `batch` | boolean | `batch` is `true` only if requested and the server's `batchWindowMs >= 0` |
 | `compression` | boolean or `"zlib"` | `compression: "zlib"` if `true` or `"zlib"` was offered and the server threshold is finite and `>= 0`, else `null` |
 | `bulkSnapshot` | boolean | `true` only if requested and the server ratio is finite and `> 0` |
 | `batchWindowMs` | number `>= 0` | effective window: requested (or server default 4) clamped to `[0, maxBatchWindowMs]` (default 50); `0` when batch is off |
+| — | — | `compressionThresholdBytes` is present only when compression is enabled (finite server threshold `>= 0`); `bulkSnapshotRatio` only when bulk substitution is enabled (finite server ratio `> 0`). An absent field means disabled — it is omitted, never `null`, because JSON cannot carry the `Infinity` a server uses to disable the feature |
 
 `welcome.capabilities` is present iff the hello carried a
 `capabilities` object (even an empty/all-false one), and then
-always contains all seven fields: `piggyback`, `batch`,
-`compression`, `bulkSnapshot`, `batchWindowMs`,
-`compressionThresholdBytes`, `bulkSnapshotRatio` (the last two
-echo server configuration even when the feature is off). Unknown
-capability keys are ignored; wrongly-typed known keys are
+always contains the five fields `piggyback`, `batch`,
+`compression`, `bulkSnapshot`, `batchWindowMs`, plus
+`compressionThresholdBytes` / `bulkSnapshotRatio` only when the
+corresponding feature is enabled (see the table). A client must
+treat a missing threshold/ratio field as "feature disabled".
+Unknown capability keys are ignored; wrongly-typed known keys are
 `bad_request`. Sessions with a `capabilities` object are
 "negotiated" and get `rev` on data frames; sessions without one
 never see `rev`, `batch`, or `compressed` frames and never get a
@@ -400,11 +408,12 @@ which never mutates its input):
   mutated) and a structurally invalid op/path throws
   `bad_request` — a client whose replica cannot apply a diff has
   diverged and must re-subscribe for a fresh snapshot (the
-  reference client does exactly this, without `bootSeq`). An
-  empty patch means the recomputed value was identical; the
-  server never sends an empty diff for a normal recomputation
-  (no change = no frame), but an already-current `bootSeq`
-  catchup is an empty-patch `diff`.
+  reference client does exactly this, without `bootSeq`, and
+  likewise when a diff arrives before any snapshot for that
+  subscription). An empty patch means the recomputed value was
+  identical; the server never sends an empty diff for a normal
+  recomputation (no change = no frame), but an already-current
+  `bootSeq` catchup is an empty-patch `diff`.
 - How the reference differ generates ops (a stranger client only
   needs `applyPatch`, but this pins the shapes it will see):
   deep-equal values produce no ops; two objects emit `delete`s
@@ -444,13 +453,13 @@ by the application.
 ### Ordering guarantees
 
 - Per session, data frames are delivered in `seq` order, with
-  three named exceptions: the `welcome` (whose `seq` is the
+  two named exceptions: the `welcome` (whose `seq` is the
   session maximum) precedes replayed frames with lower `seq`s;
-  a `bootSeq` catchup `diff` is sent immediately and can overtake
-  snapshot/ack/diff frames still queued in a batch window (its
-  `seq` is still lower than theirs will be); and `pong`/`error`
-  carry no `seq` (errors flush the batch queue first, pongs do
-  not).
+  and `pong`/`error` carry no `seq` (errors flush the batch
+  queue first, pongs do not). A `bootSeq` catchup `diff` is no
+  exception: it goes through the session's batch queue like any
+  other data frame, so it never overtakes frames already queued
+  for other subscriptions.
 - Diffs caused by an action precede its `ack` (above).
 - Inside a `batch`, frames are in `seq` order; a coalesced
   subscription keeps the queue position of its first enqueue in
@@ -462,7 +471,13 @@ by the application.
   `snapshot` for an existing subscription at any time (bulk
   fallback, re-subscribe, resume re-snapshot). The reference
   client drops snapshot/diff/ack frames for unknown ids but
-  still advances `lastSeq` past them.
+  still advances `lastSeq` past them. A `diff` for a known
+  subscription that has no server data yet (its snapshot never
+  landed) or whose patch fails to apply is not silently dropped:
+  the reference client marks the subscription not-server-known
+  and re-subscribes it — once per connection, so a burst of
+  unappliable diffs cannot storm re-subscribes — and the fresh
+  snapshot heals the replica.
 
 ### Cold start
 
@@ -504,13 +519,15 @@ Two mechanisms, usable together:
    it), must be JSON with a `subscriptions` array (400
    otherwise), and `Authorization: Bearer …` takes precedence
    over a body `token`. Subscriptions are evaluated sequentially
-   in request order, are **not** deduplicated by id (duplicate
-   ids each get a snapshot), are capped at
+   in request order, are deduplicated by id last-wins (the same
+   as piggyback — a repeated id is evaluated once, with the last
+   entry's query/args), are capped at
    `maxSubscriptionsPerHello` (default 100; excess entries get a
    per-subscription `bad_request` error), ignore `bootSeq`, and
    create no session or subscription. A malformed entry (no
-   string `id`/`query`) yields an `errors` entry **without** an
-   `id`. Each snapshot gets its own freshly incremented `rev`;
+   string `id`/`query`) yields an `errors` entry carrying the
+   entry's `id` whenever it has a string `id`; an entry with no
+   string `id` has no `id` to carry. Each snapshot gets its own freshly incremented `rev`;
    the response `rev` is their maximum, or 0 when there are
    none. Every response carries `Cache-Control: no-store`,
    `Vary: authorization, accept-encoding`, and CORS headers

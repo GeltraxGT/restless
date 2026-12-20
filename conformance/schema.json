@@ -172,6 +172,10 @@
           "pattern": "^[a-z0-9][a-z0-9-]*$",
           "type": "string"
         },
+        "serverOptions": {
+          "description": "Options passed to createRestlessServer for the fixture (reference runner only; skipped with --url). JSON has no Infinity, so the string \"Infinity\" means the number Infinity.",
+          "type": "object"
+        },
         "spec": {
           "type": "string"
         },
