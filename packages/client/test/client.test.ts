@@ -6,6 +6,7 @@ import {
   RestlessClient,
   type StorageAdapter,
   type WebSocketImpl,
+  type WebSocketLike,
 } from "../src/index.js";
 
 const WS = WebSocket as unknown as WebSocketImpl;
@@ -22,12 +23,14 @@ function makeServer(opts: Parameters<typeof createRestlessServer>[0] = {}) {
     nextId: 1,
     creates: 0,
     slowRuns: 0,
+    other: { n: 0 },
   };
   const server = createRestlessServer({
     auth: (token) => (token === "good" ? { id: "u1", role: "user" } : token === "admin" ? { id: "root", role: "admin" } : null),
     ...opts,
   });
   server.live("tasks", () => state.tasks);
+  server.live("other", () => ({ n: state.other.n }));
   server.live("secret", () => 42, {
     authorize: (ctx) => (ctx.user as { role: string }).role === "admin",
   });
@@ -85,6 +88,118 @@ function memoryStorage(): StorageAdapter & { map: Map<string, string> } {
     removeItem: (k) => void map.delete(k),
   };
 }
+
+/**
+ * WebSocketImpl that drops the first standalone snapshot for one
+ * query (a lossy-proxy stand-in): the client's replica for that
+ * subscription then has no server data when the first diff arrives.
+ * Also records every subscribe frame id sent, so the test can
+ * assert the recovery re-subscribes exactly once.
+ */
+function droppingSocketImpl(
+  dropQuery: string,
+  dropped: { count: number },
+  sentSubscribes: string[],
+): WebSocketImpl {
+  return class implements WebSocketLike {
+    private inner: WebSocket;
+    private handlers = new Map<string, Set<(event: never) => void>>();
+    private droppedSnapshot = false;
+
+    constructor(url: string) {
+      this.inner = new WebSocket(url);
+      this.inner.on("open", () => this.emit("open", {}));
+      this.inner.on("message", (data) => {
+        const text = data.toString();
+        try {
+          const frame = JSON.parse(text) as { type?: string; query?: string };
+          if (!this.droppedSnapshot && frame.type === "snapshot" && frame.query === dropQuery) {
+            this.droppedSnapshot = true;
+            dropped.count++;
+            return; // swallow: the client never sees this snapshot
+          }
+        } catch { /* pass unparseable frames through */ }
+        this.emit("message", { data: text });
+      });
+      this.inner.on("close", () => this.emit("close", {}));
+      this.inner.on("error", (err) => this.emit("error", err));
+    }
+
+    get readyState(): number {
+      return this.inner.readyState;
+    }
+    send(data: string): void {
+      try {
+        const frame = JSON.parse(data) as { type?: string; id?: string };
+        if (frame.type === "subscribe" && typeof frame.id === "string") {
+          sentSubscribes.push(frame.id);
+        }
+      } catch { /* ignore */ }
+      this.inner.send(data);
+    }
+    close(code?: number, reason?: string): void {
+      this.inner.close(code, reason);
+    }
+    addEventListener(type: string, listener: (event: never) => void): void {
+      let set = this.handlers.get(type);
+      if (!set) {
+        set = new Set();
+        this.handlers.set(type, set);
+      }
+      set.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: never) => void): void {
+      this.handlers.get(type)?.delete(listener);
+    }
+    private emit(type: string, event: unknown): void {
+      for (const fn of this.handlers.get(type) ?? []) fn(event as never);
+    }
+  } as unknown as WebSocketImpl;
+}
+
+test("dropped snapshot: diff for a no-data subscription re-subscribes once and the replica converges", async () => {
+  const { server, state } = makeServer();
+  const url = await start(server);
+  try {
+    const dropped = { count: 0 };
+    const subscribes: string[] = [];
+    const c = client(url, { WebSocketImpl: droppingSocketImpl("other", dropped, subscribes) });
+    c.live("tasks", () => {});
+    await c.connect();
+    // Subscribe "other" after connect: its snapshot is standalone
+    // (not in welcome) and the proxy drops it.
+    const otherSub = c.live("other", () => {});
+    await waitFor(() => dropped.count === 1, "first other snapshot dropped");
+    assert.strictEqual(otherSub.get(), undefined, "no replica yet: snapshot was dropped");
+    // The initial subscribe above is legitimate; only re-subscribes
+    // after the drop count toward the "exactly once" assertion.
+    subscribes.length = 0;
+
+    // Two state changes, spaced so two diffs arrive: each diff has
+    // no base to apply to, but the recovery must re-subscribe once.
+    state.other.n = 1;
+    await server.publish("other");
+    await new Promise((r) => setTimeout(r, 50));
+    state.other.n = 2;
+    await server.publish("other");
+    await waitFor(
+      () => {
+        const v = otherSub.get() as { n: number } | undefined;
+        return v !== undefined && v.n === 2;
+      },
+      "replica converges after re-subscribe",
+    );
+    assert.deepStrictEqual(otherSub.get(), { n: 2 });
+    assert.strictEqual(
+      subscribes.filter((id) => id === otherSub.id).length,
+      1,
+      "exactly one recovery re-subscribe, no storm",
+    );
+    c.close();
+  } finally {
+    await server.close();
+  }
+});
 
 test("snapshot, call, diff updates replica; doIt alias; ping", async () => {
   const { server } = makeServer();

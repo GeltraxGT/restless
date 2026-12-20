@@ -200,7 +200,7 @@
   },
   "$id": "https://github.com/GeltraxGT/restless/blob/main/conformance/schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Language-neutral raw-frame vectors for the Restless wire protocol (SPEC.md). See conformance/README.md for semantics; this schema checks structure only.",
+  "description": "Language-neutral raw-frame vectors for the Restless wire protocol (SPEC.md). See conformance/README.md for semantics; this schema checks structure only. JSON has no Infinity, so the string \"Infinity\" means the number Infinity.",
   "properties": {
     "description": {
       "type": "string"
