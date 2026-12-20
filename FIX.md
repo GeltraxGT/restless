@@ -11,7 +11,7 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 
 | # | Item | Severity | Status |
 |---|------|----------|--------|
-| 1 | Session takeover with only a sessionId | critical | **PR #44**, merge it |
+| 1 | Session takeover with only a sessionId | critical | **merged** (PR #44, `ff5e345`) |
 | 2 | No heartbeat / dead-link detection | critical | **PR #46**, merge it |
 | 3 | No frame-size limit, hello timeout, rate limit, session caps | security | todo |
 | 4 | `authorize` never re-checked (#40.4) | security | decide + todo |
@@ -38,7 +38,7 @@ vectors also cite it.
 
 ## 1. Session takeover: PR #44
 A `hello` with only `sessionId` resumed that session and replaced its user. Now a resume requires
-`resumeToken` and the same user. **Action:** review and merge #44.
+`resumeToken` and the same user. **Status:** merged as PR #44 (`ff5e345`, 2026-12-20).
 
 ## 2. Heartbeat: PR #46
 Dead links (no FIN) were never noticed. Now the server sends ws pings and terminates dead
