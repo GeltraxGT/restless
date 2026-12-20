@@ -3,3 +3,21 @@ dist/
 *.log
 .restless/
 bench/results.json.tmp
+
+# Docs kept local only (not published)
+CONTRACT.md
+RELEASING.md
+SPEC.md
+conformance/README.md
+docs/MANDALA.md
+docs/SPEC-AUDIT.md
+docs/architecture.md
+docs/languages/README.md
+docs/languages/c-cpp.md
+docs/languages/go.md
+docs/languages/java.md
+docs/languages/node-typescript.md
+docs/languages/python.md
+docs/languages/rust.md
+docs/migrate-from-rest.md
+docs/multi-node.md

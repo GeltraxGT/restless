@@ -82,11 +82,11 @@ Public read-mostly queries can skip the cold-start snapshot: mark them
 to the server, and `edgeBoot: true` to the client — changes auto-publish
 to the edge, the welcome frame advertises the snapshot URL, and the
 client renders from the CDN copy, then catches up by diff. See
-[SPEC.md](SPEC.md#edge-auto-publish--snapshot-boot-fix-4).
+SPEC.md.
 
-Protocol details: [SPEC.md](SPEC.md). Design and failure modes:
-[docs/architecture.md](docs/architecture.md). Using Restless from other
-languages (Go + Python SDKs published, raw frames for the rest): [docs/languages/](docs/languages/README.md).
+Protocol details: SPEC.md. Design and failure modes:
+docs/architecture.md. Using Restless from other
+languages (Go + Python SDKs published, raw frames for the rest): docs/languages/.
 
 ## Benchmark
 
@@ -223,7 +223,7 @@ cached revalidate is 304 / 0 B, see
   Two-node action→visible on the other node: 7 ms median/p95
   (shared in-memory stores, one process; **live Redis UNVERIFIED**,
   adapter is mock-tested only). See
-  [docs/multi-node.md](docs/multi-node.md).
+  docs/multi-node.md.
 - **Debug/bridge:** `restless query/action/tail` against a running
   server (127–138 ms per CLI invocation including Node spawn; tail
   first frame 123 ms), dev-only debug endpoint with frame log
@@ -247,7 +247,7 @@ client deletes refetch/cache-invalidation code. Keep HTTP where it is
 right: public cacheable reads → `@geltraxgt/restless-edge`, partners/scripts →
 `@geltraxgt/restless-bridge`, webhooks → bridge inbox + `publish()`, uploads →
 `@geltraxgt/restless-blob`. Full guide with mapping table and pitfalls:
-[docs/migrate-from-rest.md](docs/migrate-from-rest.md).
+docs/migrate-from-rest.md.
 
 ## Limits
 
@@ -280,14 +280,14 @@ right: public cacheable reads → `@geltraxgt/restless-edge`, partners/scripts �
 
 ## Status, real app, releasing
 
-- Goal chart and honest status per pillar: [docs/MANDALA.md](docs/MANDALA.md).
+- Goal chart and honest status per pillar: docs/MANDALA.md.
 - Real app built on Restless:
   [PulseBoard](https://github.com/GeltraxGT/pulseboard) — live team
   board with persistence, CDN public snapshot (1,431 B brotli,
   304 / 0 B revalidate), cold-start bootstrap and E2E notes.
 - Packages (`@geltraxgt/restless-*`) are **publish-ready but not on npm
   yet**: tag-triggered release workflow + pack check are in place, and
-  the first publish is the owner's step — see [RELEASING.md](RELEASING.md)
+  the first publish is the owner's step — see RELEASING.md
   and issue #29. Until then, consumers vendor the built packages
   (PulseBoard: `npm run refresh-vendor`).
 
