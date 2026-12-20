@@ -1055,7 +1055,7 @@ export class RestlessServer {
       return fail(404, "not_found", `no such debug route: ${method} ${url.pathname}`);
     } catch (e) {
       if (e instanceof RestlessError) {
-        const status = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, conflict: 409, version: 400, internal: 500, rate_limited: 429 }[e.code] ?? 500;
+        const status = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, conflict: 409, version: 400, internal: 500, rate_limited: 429, superseded: 409 }[e.code] ?? 500;
         return fail(status, e.code, e.message);
       }
       // Unknown handler error: never leak its message over HTTP

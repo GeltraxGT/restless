@@ -209,6 +209,11 @@ every fix below documents what the code already does.
    recover via resume (the gap is recorded as applied); only a
    fresh subscribe heals it. The applyPatch-failure path does
    re-subscribe; the no-server-data path does not.
+   **Fixed (FIX.md item 7):** the no-server-data path now uses
+   the same recovery as the applyPatch-failure path — mark the
+   subscription not-server-known and re-subscribe it, debounced
+   to once per connection. Unknown ids are still dropped (with
+   `lastSeq` advancing, as SPEC.md states).
 7. **No hello timeout or max frame size** in the reference server
    (`ws` defaults only) — a slow-loris / oversized-frame exposure
    worth a deliberate limit.
@@ -252,11 +257,3 @@ every fix below documents what the code already does.
 - Whether multi-node store/pubsub formats should be promoted
   into SPEC.md as a versioned internal wire, or stay
   implementation detail behind `docs/multi-node.md`.
-
-## Fixed (FIX.md item 7)
-
-Finding 6 above (no-server-data path): it now uses the same
-recovery as the applyPatch-failure path — mark the subscription
-not-server-known and re-subscribe it, debounced to once per
-connection. Unknown ids are still dropped (with `lastSeq`
-advancing, as SPEC.md states).

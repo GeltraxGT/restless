@@ -18,8 +18,15 @@
  *   plus an optional localStorage-compatible `storage` adapter) and
  *   flushes on reconnect with the *same* idempotency keys, so a
  *   resend after a crash mid-flight is deduped server-side. Pending
- *   call promises resolve on ack, reject on error frame.
- * - Auto-reconnect with exponential backoff; resume sends
+ *   call promises resolve on ack, reject on error frame. With
+ *   `coalesceKey`, an unsent queued call is replaced in place by a
+ *   newer call with the same key ("latest wins"); the old promise
+ *   rejects with RestlessError("superseded"). Sent calls are never
+ *   replaced.
+ * - Auto-reconnect with exponential backoff and full jitter
+ *   (`random()` injectable via `reconnect.random`); in browsers
+ *   `online` reconnects immediately (attempts reset) and `offline`
+ *   pauses reconnect attempts. Resume sends
  *   sessionId+lastSeq so the server replays missed frames. If the
  *   server cannot resume, subscriptions are re-created and fresh
  *   snapshots replace the replicas. A 4408 close (server hello
@@ -104,6 +111,12 @@ export interface ReconnectOptions {
   maxDelayMs?: number;
   /** Give up after this many consecutive failures. Default: never. */
   maxAttempts?: number;
+  /**
+   * Random source for full-jitter backoff: the delay for attempt n
+   * is `random() * min(maxDelayMs, initialDelayMs * 2^n)`.
+   * Default Math.random. Inject a deterministic function in tests.
+   */
+  random?: () => number;
 }
 
 export interface BootstrapOptions {
@@ -195,6 +208,15 @@ export interface CallOptions<T = never> {
   optimistic?: OptimisticOptions<T>;
   /** Supply your own key to dedupe across client instances. */
   idempotencyKey?: string;
+  /**
+   * "Latest wins" for the offline outbox (FIX.md #13): while a call
+   * with this key sits unsent in the outbox, a newer call with the
+   * same key replaces its args and idempotency key in place (same
+   * position, same frame id) and the old promise rejects with
+   * RestlessError("superseded"). Once a call has been sent, it is
+   * never replaced. Unkeyed calls are never coalesced.
+   */
+  coalesceKey?: string;
 }
 
 export interface LiveSubscription<T = unknown> {
@@ -245,6 +267,7 @@ interface PendingCall {
   name: string;
   args: unknown;
   idempotencyKey: string;
+  coalesceKey?: string;
   resolve: (result: never) => void;
   reject: (error: unknown) => void;
   optimisticSubId?: string;
@@ -255,6 +278,11 @@ interface OutboxEntry {
   name: string;
   args: unknown;
   idempotencyKey: string;
+  /** FIX.md #13: "latest wins" key; entries without one never coalesce. */
+  coalesceKey?: string;
+  /** True once the frame has been sent at least once. Sent entries
+   * are never replaced by a newer call with the same coalesceKey. */
+  sent: boolean;
 }
 
 const WS_OPEN = 1;
@@ -273,6 +301,7 @@ export class RestlessClient {
   private readonly storage?: StorageAdapter;
   private readonly storageKey: string;
   private readonly reconnectOpts: ReconnectOptions | null;
+  private readonly randomFn: () => number;
   private readonly onError?: RestlessClientOptions["onError"];
   private readonly onStatus?: RestlessClientOptions["onStatus"];
   private readonly piggyback: boolean;
@@ -289,6 +318,14 @@ export class RestlessClient {
   private welcomed = false;
   private intentionalClose = false;
   private fatal = false;
+  /** True once connect() has been called at least once. The
+   * online/offline handlers only reconnect a client that has
+   * started; they never connect a client the app never started. */
+  private started = false;
+  /** True while the browser reports offline: reconnect attempts are
+   * paused (no timer) until the `online` event fires. */
+  private pausedOffline = false;
+  private netListenersAttached = false;
   private connectPromise: Promise<void> | null = null;
   private connectResolve: (() => void) | null = null;
   private connectReject: ((e: unknown) => void) | null = null;
@@ -331,6 +368,8 @@ export class RestlessClient {
         : options.reconnect === true || options.reconnect === undefined
           ? {}
           : options.reconnect;
+    this.randomFn = this.reconnectOpts?.random ?? Math.random;
+    this.attachNetListeners();
     this.onError = options.onError;
     this.onStatus = options.onStatus;
     this.heartbeatMs = options.heartbeatMs ?? 15_000;
@@ -369,6 +408,64 @@ export class RestlessClient {
     this.loadOutbox();
   }
 
+  /**
+   * Browser online/offline handling (FIX.md #14). In browsers,
+   * `online` reconnects immediately (attempts reset) and `offline`
+   * pauses reconnect attempts until the network returns. No-ops in
+   * Node, where globalThis has no addEventListener. Listeners are
+   * removed by close().
+   */
+  private attachNetListeners(): void {
+    if (!this.reconnectOpts || this.netListenersAttached) return;
+    const g = globalThis as unknown as {
+      addEventListener?: (type: string, listener: () => void) => void;
+    };
+    if (typeof g.addEventListener !== "function") return;
+    g.addEventListener("online", this.handleOnline);
+    g.addEventListener("offline", this.handleOffline);
+    this.netListenersAttached = true;
+  }
+
+  private detachNetListeners(): void {
+    if (!this.netListenersAttached) return;
+    const g = globalThis as unknown as {
+      removeEventListener?: (type: string, listener: () => void) => void;
+    };
+    if (typeof g.removeEventListener === "function") {
+      g.removeEventListener("online", this.handleOnline);
+      g.removeEventListener("offline", this.handleOffline);
+    }
+    this.netListenersAttached = false;
+  }
+
+  /** Arrow fields so add/removeEventListener get the same identity. */
+  private handleOnline = (): void => {
+    // Clear the paused flag even when already connected, so a later
+    // disconnect is not stuck thinking we are still offline.
+    this.pausedOffline = false;
+    if (!this.started || this.intentionalClose || this.fatal || !this.reconnectOpts) return;
+    if (this.connected) return;
+    this.reconnectAttempt = 0;
+    this.reconnectNow();
+  };
+
+  private handleOffline = (): void => {
+    // Pause a pending reconnect; the socket itself may stay open,
+    // and if it later closes while offline, scheduleReconnect defers.
+    this.pausedOffline = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  };
+
+  /** navigator.onLine when the environment reports it, else online. */
+  private isOnline(): boolean {
+    if (this.pausedOffline) return false;
+    const nav = (globalThis as unknown as { navigator?: { onLine?: unknown } }).navigator;
+    return typeof nav?.onLine === "boolean" ? nav.onLine : true;
+  }
+
   get connected(): boolean {
     return this.welcomed && this.socket !== null && this.socket.readyState === WS_OPEN;
   }
@@ -396,6 +493,7 @@ export class RestlessClient {
     if (this.connectPromise) return this.connectPromise;
     this.intentionalClose = false;
     this.fatal = false;
+    this.started = true;
     this.connectPromise = new Promise<void>((resolve, reject) => {
       this.connectResolve = resolve;
       this.connectReject = reject;
@@ -420,6 +518,7 @@ export class RestlessClient {
       this.wakeListener = null;
     }
     this.bootstrapGeneration++;
+    this.detachNetListeners();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -697,24 +796,39 @@ export class RestlessClient {
       }
       return;
     }
-    const delay = Math.min(maxDelayMs, initialDelayMs * 2 ** this.reconnectAttempt);
+    // Offline: pause — no timer. The `online` handler (or a later
+    // scheduleReconnect once back online) restarts the attempt.
+    if (!this.isOnline()) {
+      this.pausedOffline = true;
+      return;
+    }
+    // Full jitter (FIX.md #14): random() * min(max, base * 2^n), so
+    // clients of a restarted node spread out instead of retrying
+    // in lockstep. `random` is injectable for deterministic tests.
+    const cap = Math.min(maxDelayMs, initialDelayMs * 2 ** this.reconnectAttempt);
+    const delay = this.randomFn() * cap;
     this.reconnectAttempt++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.intentionalClose || this.fatal) return;
-      if (!this.connectPromise) {
-        // Background reconnect (not an explicit connect() call):
-        // swallow the promise; status flows via onStatus.
-        this.connectPromise = new Promise<void>((resolve, reject) => {
-          this.connectResolve = resolve;
-          this.connectReject = reject;
-        });
-        this.connectPromise.catch(() => { /* reported via onStatus/onError */ });
-      }
-      this.openSocket();
+      this.reconnectNow();
     }, delay);
     // Don't keep a Node process alive just for a reconnect timer.
     (this.reconnectTimer as { unref?: () => void }).unref?.();
+  }
+
+  /** Reconnect right now (timer fired, or browser `online` event). */
+  private reconnectNow(): void {
+    if (this.intentionalClose || this.fatal) return;
+    if (!this.connectPromise) {
+      // Background reconnect (not an explicit connect() call):
+      // swallow the promise; status flows via onStatus.
+      this.connectPromise = new Promise<void>((resolve, reject) => {
+        this.connectResolve = resolve;
+        this.connectReject = reject;
+      });
+      this.connectPromise.catch(() => { /* reported via onStatus/onError */ });
+    }
+    this.openSocket();
   }
 
   /* ---------------- frames ---------------- */
@@ -1172,23 +1286,68 @@ export class RestlessClient {
   /* ---------------- actions / outbox ---------------- */
 
   call<R = unknown>(name: string, args: unknown = {}, options: CallOptions = {}): Promise<R> {
-    const id = nextId("a");
+    // FIX.md #13 "latest wins": an unsent outbox entry with the
+    // same coalesceKey is replaced in place — same position, same
+    // frame id, new args and idempotency key — and the old promise
+    // rejects with RestlessError("superseded"). Sent entries are
+    // never replaced, and unkeyed calls never coalesce.
+    let id = nextId("a");
     const idempotencyKey = options.idempotencyKey ?? nextId("k");
+    let coalescedEntry: OutboxEntry | undefined;
+    if (options.coalesceKey !== undefined) {
+      coalescedEntry = this.outbox.find(
+        (e) => e.coalesceKey === options.coalesceKey && !e.sent,
+      );
+      if (coalescedEntry) {
+        const oldCall = this.pending.get(coalescedEntry.id);
+        id = coalescedEntry.id; // keep position and frame id
+        coalescedEntry.args = clone(args ?? {});
+        coalescedEntry.idempotencyKey = idempotencyKey;
+        if (oldCall) {
+          this.pending.delete(coalescedEntry.id);
+          // Roll back the old call's optimistic overlay, if any.
+          this.settleOptimistic(oldCall);
+          oldCall.reject(
+            new RestlessError(
+              "superseded",
+              `call to ${coalescedEntry.name} superseded by a newer call with coalesceKey "${options.coalesceKey}"`,
+            ),
+          );
+        }
+      }
+    }
     return new Promise<R>((resolve, reject) => {
       const call: PendingCall = {
         id,
         name,
         args: clone(args ?? {}),
         idempotencyKey,
+        ...(options.coalesceKey !== undefined ? { coalesceKey: options.coalesceKey } : {}),
         resolve: resolve as (result: never) => void,
         reject,
       };
       this.pending.set(id, call);
       if (options.optimistic) this.applyOptimistic(call, options.optimistic);
-      const entry: OutboxEntry = { id, name, args: clone(args ?? {}), idempotencyKey };
-      this.outbox.push(entry);
+      if (!coalescedEntry) {
+        const entry: OutboxEntry = {
+          id,
+          name,
+          args: clone(args ?? {}),
+          idempotencyKey,
+          ...(options.coalesceKey !== undefined ? { coalesceKey: options.coalesceKey } : {}),
+          sent: false,
+        };
+        this.outbox.push(entry);
+      }
       this.persistOutbox();
-      if (this.connected) this.sendAction(entry);
+      if (this.connected) {
+        const entry = this.outbox.find((e) => e.id === id);
+        if (entry) {
+          this.sendAction(entry);
+          this.persistOutbox(); // record sent=true, so a crash
+          // after send can never replace an already-sent call
+        }
+      }
       // else: stays in the outbox, flushed on (re)connect.
     });
   }
@@ -1199,6 +1358,7 @@ export class RestlessClient {
   }
 
   private sendAction(entry: OutboxEntry): void {
+    entry.sent = true; // sent entries are never coalesced away (#13)
     this.send({
       type: "action",
       id: entry.id,
@@ -1210,6 +1370,7 @@ export class RestlessClient {
 
   private flushOutbox(): void {
     for (const entry of [...this.outbox]) this.sendAction(entry);
+    this.persistOutbox(); // record sent=true for the flushed entries
   }
 
   /**
@@ -1248,8 +1409,14 @@ export class RestlessClient {
       const parsed = JSON.parse(raw) as OutboxEntry[];
       if (Array.isArray(parsed)) {
         this.outbox = parsed.filter(
-          (e) => e && typeof e.id === "string" && typeof e.name === "string" && typeof e.idempotencyKey === "string",
-        );
+          (e) =>
+            e &&
+            typeof e.id === "string" &&
+            typeof e.name === "string" &&
+            typeof e.idempotencyKey === "string" &&
+            (e.coalesceKey === undefined || typeof e.coalesceKey === "string") &&
+            (e.sent === undefined || typeof e.sent === "boolean"),
+        ).map((e) => ({ ...e, sent: e.sent ?? false }));
       }
     } catch {
       this.outbox = [];

@@ -32,7 +32,11 @@ export type RestlessErrorCode =
   | "conflict"
   | "internal"
   | "version"
-  | "rate_limited";
+  | "rate_limited"
+  /** Client-local: an unsent outbox call replaced by a newer call
+   * with the same coalesceKey (FIX.md #13). Never sent on the wire
+   * by the server. */
+  | "superseded";
 
 export class RestlessError extends Error {
   readonly code: RestlessErrorCode;
@@ -546,6 +550,9 @@ export function decodeBase64(text: string): Uint8Array {
 const ERROR_CODES: ReadonlySet<string> = new Set([
   "unauthorized", "forbidden", "not_found", "bad_request", "conflict", "internal", "version",
   "rate_limited",
+  // "superseded" is client-local (FIX.md #13) but kept in the wire
+  // set so a client that ever forwards it is not rejected as unknown.
+  "superseded",
 ]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
