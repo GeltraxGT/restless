@@ -394,3 +394,237 @@ test("live args overload and get() before snapshot", async () => {
     await server.close();
   }
 });
+
+test("outbox coalesce: 40 offline keyed calls send 1 frame, older promises reject superseded", async () => {
+  const { server, state } = makeServer();
+  const url = await start(server);
+  const storage = memoryStorage();
+  const c = client(url, {
+    storage,
+    // random: () => 1 → the reconnect delay is the full 100 ms cap,
+    // so the client cannot reconnect mid-test while we queue calls.
+    reconnect: { initialDelayMs: 100, maxDelayMs: 100, random: () => 1 },
+  });
+  try {
+    await c.connect();
+    const sub = c.live<Task[]>("tasks", {}, () => {});
+    await waitFor(() => sub.get() !== undefined, "snapshot");
+
+    c.disconnect();
+    await new Promise((r) => setTimeout(r, 80)); // let the socket close land
+    const storedKey = (): string | undefined => {
+      const stored = JSON.parse(storage.map.get("restless.outbox") ?? "[]") as {
+        idempotencyKey?: string;
+      }[];
+      return stored[0]?.idempotencyKey;
+    };
+    const promises: Promise<unknown>[] = [];
+    let firstKey: string | undefined;
+    for (let i = 0; i < 40; i++) {
+      const p = c.call("createTask", { title: `move-${i}` }, { coalesceKey: "move" });
+      p.catch(() => { /* superseded rejections are asserted below */ });
+      promises.push(p);
+      if (i === 0) firstKey = storedKey();
+    }
+    assert.strictEqual(c.outboxSize, 1, "40 keyed calls coalesce to 1 outbox entry");
+    const stored = JSON.parse(storage.map.get("restless.outbox") ?? "[]") as {
+      coalesceKey?: string;
+      args?: { title?: string };
+      idempotencyKey?: string;
+      sent?: boolean;
+    }[];
+    assert.strictEqual(stored.length, 1);
+    assert.strictEqual(stored[0].coalesceKey, "move", "key persisted via storage adapter");
+    assert.strictEqual(stored[0].args?.title, "move-39", "latest args kept");
+    assert.strictEqual(stored[0].sent, false);
+    assert.notStrictEqual(stored[0].idempotencyKey, firstKey, "idempotency key replaced");
+
+    const results = await Promise.allSettled(promises);
+    for (let i = 0; i < 39; i++) {
+      assert.strictEqual(results[i].status, "rejected", `call ${i} rejected`);
+      assert.strictEqual(
+        (results[i] as PromiseRejectedResult).reason.code,
+        "superseded",
+        `call ${i} rejects with superseded`,
+      );
+    }
+    assert.strictEqual(results[39].status, "fulfilled");
+    assert.strictEqual(
+      (results[39] as PromiseFulfilledResult<Task>).value.title,
+      "move-39",
+    );
+    assert.strictEqual(state.creates, 1, "server ran exactly one action");
+    assert.strictEqual(state.tasks.length, 1);
+    assert.strictEqual(state.tasks[0].title, "move-39");
+    assert.strictEqual(c.outboxSize, 0);
+    assert.strictEqual(storage.map.size, 0, "persisted outbox cleared after ack");
+  } finally {
+    c.close();
+    await server.close();
+  }
+});
+
+test("outbox coalesce: mixed keyed/unkeyed calls keep FIFO order (replacement keeps its slot)", async () => {
+  const { server, state } = makeServer();
+  const url = await start(server);
+  const c = client(url, {
+    // random: () => 1 → the reconnect delay is the full 100 ms cap,
+    // so the client cannot reconnect mid-test while we queue calls.
+    reconnect: { initialDelayMs: 100, maxDelayMs: 100, random: () => 1 },
+  });
+  try {
+    await c.connect();
+    c.disconnect();
+    await new Promise((r) => setTimeout(r, 80));
+    const pA = c.call("createTask", { title: "a" }, { coalesceKey: "k" });
+    pA.catch(() => {});
+    const pB = c.call("createTask", { title: "b" });
+    const pC = c.call("createTask", { title: "c" }, { coalesceKey: "k" }); // replaces a, keeps its slot
+    const pD = c.call("createTask", { title: "d" });
+    assert.strictEqual(c.outboxSize, 3);
+    const results = await Promise.allSettled([pA, pB, pC, pD]);
+    assert.strictEqual(results[0].status, "rejected");
+    assert.strictEqual((results[0] as PromiseRejectedResult).reason.code, "superseded");
+    assert.strictEqual(results[1].status, "fulfilled");
+    assert.strictEqual(results[2].status, "fulfilled");
+    assert.strictEqual(results[3].status, "fulfilled");
+    assert.deepStrictEqual(
+      state.tasks.map((t) => t.title),
+      ["c", "b", "d"],
+      "replacement kept a's first slot; unkeyed calls unaffected",
+    );
+  } finally {
+    c.close();
+    await server.close();
+  }
+});
+
+test("outbox coalesce: sent calls are never replaced", async () => {
+  const { server, state } = makeServer();
+  const url = await start(server);
+  const c = client(url);
+  try {
+    await c.connect();
+    const p1 = c.call<Task>("slowCreate", { title: "first" }, { coalesceKey: "slow" });
+    await new Promise((r) => setTimeout(r, 20)); // frame already sent (send is sync)
+    const p2 = c.call<Task>("slowCreate", { title: "second" }, { coalesceKey: "slow" });
+    assert.strictEqual(c.outboxSize, 2, "sent call stays, new call queues separately");
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.strictEqual(r1.title, "first");
+    assert.strictEqual(r2.title, "second");
+    assert.strictEqual(state.slowRuns, 2, "both actions ran server-side");
+  } finally {
+    c.close();
+    await server.close();
+  }
+});
+
+test("outbox coalesce: key persisted; restored entry coalesces in a new instance", async () => {
+  const { server, state } = makeServer();
+  const url = await start(server);
+  const storage = memoryStorage();
+  const first = client(url, { storage });
+  const queued = first.call("createTask", { title: "old" }, { coalesceKey: "move" });
+  queued.catch(() => { /* first client closes before ack */ });
+  assert.strictEqual(first.outboxSize, 1);
+  first.close(); // rejects queued, outbox stays persisted
+  const stored = JSON.parse(storage.map.get("restless.outbox") ?? "[]") as {
+    coalesceKey?: string;
+    sent?: boolean;
+  }[];
+  assert.strictEqual(stored.length, 1);
+  assert.strictEqual(stored[0].coalesceKey, "move");
+  assert.strictEqual(stored[0].sent, false);
+
+  const second = client(url, { storage, reconnect: { initialDelayMs: 50, maxDelayMs: 50 } });
+  try {
+    assert.strictEqual(second.outboxSize, 1, "restored from storage");
+    // A new call with the same key replaces the restored entry (it
+    // has no live promise to reject, so nothing rejects).
+    const p = second.call<Task>("createTask", { title: "new" }, { coalesceKey: "move" });
+    assert.strictEqual(second.outboxSize, 1);
+    await second.connect();
+    const created = await p;
+    assert.strictEqual(created.title, "new");
+    assert.strictEqual(state.creates, 1, "only the replacement ran");
+    assert.strictEqual(state.tasks[0].title, "new");
+  } finally {
+    second.close();
+    await server.close();
+  }
+});
+
+test("reconnect jitter: injectable random controls the delay", async () => {
+  const { server } = makeServer();
+  const url = await start(server);
+  // random() = 0 → delay 0 even with a 10 s base: reconnects at once.
+  const fast = client(url, {
+    reconnect: { initialDelayMs: 10000, maxDelayMs: 10000, random: () => 0 },
+  });
+  try {
+    await fast.connect();
+    fast.disconnect();
+    await waitFor(() => fast.connected, "immediate reconnect with random()=0", 2000);
+  } finally {
+    fast.close();
+  }
+
+  // random() = 1 → full cap delay: no reconnect within 400 ms of a 2000 ms cap.
+  const slow = client(url, {
+    reconnect: { initialDelayMs: 2000, maxDelayMs: 2000, random: () => 1 },
+  });
+  try {
+    await slow.connect();
+    slow.disconnect();
+    await new Promise((r) => setTimeout(r, 400));
+    assert.strictEqual(slow.connected, false, "full-cap delay has not fired yet");
+  } finally {
+    slow.close();
+    await server.close();
+  }
+});
+
+test("reconnect online/offline: pauses while offline, reconnects immediately on online", async () => {
+  const { server } = makeServer();
+  const url = await start(server);
+  // Stub browser network events: the client reads addEventListener
+  // off globalThis at construction time. No navigator stub is
+  // needed: the client's `offline` handler pauses reconnects
+  // itself, and `online` clears the pause.
+  const listeners = new Map<string, Set<() => void>>();
+  const g = globalThis as unknown as {
+    addEventListener?: unknown;
+    removeEventListener?: unknown;
+  };
+  const origAdd = g.addEventListener;
+  const origRemove = g.removeEventListener;
+  g.addEventListener = (type: string, fn: () => void) => {
+    if (!listeners.has(type)) listeners.set(type, new Set());
+    listeners.get(type)!.add(fn);
+  };
+  g.removeEventListener = (type: string, fn: () => void) => {
+    listeners.get(type)?.delete(fn);
+  };
+  const fire = (type: string): void => {
+    for (const fn of [...(listeners.get(type) ?? [])]) fn();
+  };
+  const c = client(url, { reconnect: { initialDelayMs: 100, maxDelayMs: 100 } });
+  try {
+    await c.connect();
+    // Go offline, then drop the socket: no reconnect while offline.
+    fire("offline");
+    c.disconnect();
+    await new Promise((r) => setTimeout(r, 400));
+    assert.strictEqual(c.connected, false, "no reconnect while offline");
+    // Back online: reconnects immediately (attempts reset).
+    fire("online");
+    await waitFor(() => c.connected, "reconnect on online", 2000);
+  } finally {
+    c.close();
+    assert.strictEqual(listeners.get("online")?.size ?? 0, 0, "online listener removed on close");
+    assert.strictEqual(listeners.get("offline")?.size ?? 0, 0, "offline listener removed on close");
+    g.addEventListener = origAdd;
+    g.removeEventListener = origRemove;
+    await server.close();
+  }
+});

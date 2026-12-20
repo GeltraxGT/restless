@@ -39,12 +39,19 @@ await client.doIt("toggleTask", { id: task.id }); // alias for call()
   snapshot substitution. Opt out with `batch: false`,
   `compression: false`, `bulkSnapshot: false`, `piggyback: false`;
   tune with `batchWindowMs`.
-- **Reconnect/resume** — exponential backoff (`reconnect` option),
-  resume via `sessionId`/`resumeToken`+`lastSeq`; if the server can't resume,
-  subscriptions re-create and fresh snapshots replace replicas.
-  Auth/version errors are fatal (no retry loop). `disconnect()`
-  drops the socket but keeps state + auto-reconnect; `close()` is
-  final and rejects pending calls.
+- **Reconnect/resume** — exponential backoff with full jitter
+  (`reconnect` option; `reconnect.random` injects the random source),
+  resume via `sessionId`/`resumeToken`+`lastSeq`; in browsers `online`
+  reconnects immediately and `offline` pauses reconnect attempts.
+  If the server can't resume, subscriptions re-create and fresh
+  snapshots replace replicas. Auth/version errors are fatal
+  (no retry loop). `disconnect()` drops the socket but keeps state +
+  auto-reconnect; `close()` is final and rejects pending calls.
+- **Outbox "latest wins"** — `call(name, args, { coalesceKey })`:
+  while a keyed call sits unsent in the outbox, a newer call with
+  the same key replaces its args and idempotency key in place and
+  the old promise rejects with `RestlessError("superseded")`.
+  Sent calls are never replaced; the key persists via `storage`.
 - **Optimistic** — `call(name, args, { optimistic: { query, args?,
   apply } })` mutates that live replica immediately. Authoritative
   state is tracked underneath; on ack the overlay is dropped and
