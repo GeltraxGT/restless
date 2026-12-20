@@ -315,7 +315,7 @@ bulk snapshot substitution.
 | | `rev` | negotiated sessions only | |
 | `batch` | `seq`, `frames` | negotiated `batch` only | `frames` non-empty, snapshot/diff/ack only, `seq` order, `batch.seq` = last inner `seq`; a single queued frame is sent bare, never wrapped |
 | `compressed` | `seq`, `encoding: "zlib"`, `data` | negotiated compression only | `data` is standard padded base64 of zlib (RFC 1950) bytes of the inner frame's JSON text; inner frame is welcome/batch/snapshot/diff/ack, never nested, never error/pong |
-| `error` | `code`, `message` | always | `id` present iff tied to a request; messages are human-readable and not a stable API (except as noted) |
+| `error` | `code`, `message` | always | `id` present iff tied to a request; `errorId` present iff the server genericised a non-`RestlessError` throw (see Error codes); messages are human-readable and not a stable API (except as noted) |
 | `pong` | `t` | always | exact echo of `ping.t` |
 
 `rev` is a server-wide counter incremented for **every** stamped
@@ -335,6 +335,8 @@ order. It is comparable only within one server process lifetime.
         └──────┬──────┘  auth failure ─────► error(unauthorized) + close 4401
                │         sessionId/resumeToken disagree
                │         ─► error(bad_request) + close 4400
+               │         no hello within `helloTimeoutMs` (default 10 s)
+               │         ─► close 4408 (`hello timeout`)
                │ hello ok
                ▼
         ┌─────────────┐  subscribe/action/ping/unsubscribe, diffs pushed
@@ -353,14 +355,16 @@ Close codes a client can observe:
 | 4406 | `protocol version` | `hello.protocol !== 1` (after an `error` frame) |
 | 4401 | `unauthorized` | `auth(token)` rejected (after an `error` frame) |
 | 4400 | `bad hello` | `sessionId` and `resumeToken` identify different sessions |
+| 4408 | `hello timeout` | no `hello` arrived within `helloTimeoutMs` (default 10 s) |
 | 4409 | `session resumed elsewhere` | this session was resumed on a newer socket; the old socket is closed |
+| 1009 | *(ws: message too big)* | an inbound frame exceeded `maxFrameBytes` (default 64 KiB); session retained for resume |
 | 1013 | `backpressure` | socket `bufferedAmount` exceeded the hard cap; session retained for resume |
 | 1001 | `server closing` | server shutdown |
 | 1000 | `client closing` / `client disconnect` | reference client `close()` / `disconnect()` |
 
 The reference client treats a pre-welcome `unauthorized`/`version`
 error as fatal (no reconnect); every other close — including
-4409 and 1013 — reconnects with backoff (250 ms doubling to a
+4408, 4409, 1009 and 1013 — reconnects with backoff (250 ms doubling to a
 5 s cap, no jitter, unlimited attempts by default) and resumes.
 
 ### Error codes
@@ -368,12 +372,13 @@ error as fatal (no reconnect); every other close — including
 | Code | Meaning | Produced when |
 |---|---|---|
 | `unauthorized` | No/invalid token for a server that requires auth. | `auth(token)` returns `null`/`undefined`/`false` or throws (hello, bootstrap 401); also a handler throwing `RestlessError("unauthorized", …)` |
-| `forbidden` | Authenticated, but the handler's `authorize` said no. | `authorize` returns falsy, or throws a non-`RestlessError` (its message is carried); a thrown `RestlessError` keeps its own code |
+| `forbidden` | Authenticated, but the handler's `authorize` said no. | `authorize` returns falsy (message `not allowed`), or throws a non-`RestlessError` (message `not allowed`, plus an `errorId`; the original goes to the server's `onHandlerError` hook); a thrown `RestlessError` keeps its own code and message |
 | `not_found` | Unknown query/action name, or handler-reported missing entity. | subscribe/piggyback/bootstrap of an unregistered query, action of an unregistered name |
-| `bad_request` | Malformed frame or invalid arguments. | unparseable/invalid frame, frame before hello, duplicate hello, disagreeing resume identifiers, too many piggybacked subscriptions, invalid patch application |
+| `bad_request` | Malformed frame or invalid arguments. | unparseable/invalid frame, frame before hello, duplicate hello, disagreeing resume identifiers, too many piggybacked subscriptions, too many subscriptions in one session (`maxSubscriptionsPerSession`), invalid patch application |
 | `conflict` | Handler-reported state conflict (safe to surface to the user). | handler throws it; also a shared-store idempotency claim still in progress on another node past its deadline |
 | `version` | Protocol version mismatch in `hello`. | `hello.protocol !== 1`; socket then closes 4406 |
-| `internal` | Anything else; message is not guaranteed stable. | an action/live handler throws a non-`RestlessError` (its `message` is carried on the wire) |
+| `rate_limited` | Per-session action rate limit exceeded (retryable). | token bucket empty (`rateLimit`, default 30/s, burst 60); the action never ran, the socket stays open, the reference client keeps the action in its outbox and retries with backoff. Execution order across a throttled flush is not call order: a later action can win a refilled token while an earlier one waits for a retry |
+| `internal` | Anything else; message is not guaranteed stable. | a handler throws a non-`RestlessError`: the wire carries code `internal`, message `internal error`, and a random `errorId`; the original error goes to the server's `onHandlerError(error, ctx, errorId)` hook (default `console.error`). With the dev-only `exposeErrors: true` option the wire carries the original message instead (still with `errorId`). A thrown `RestlessError` keeps its own code and message, and never calls the hook. The bridge already genericises unknown errors the same way, so REST and WS agree. In-process callers (`server.query`/`runAction`/`act`) still receive the original error — only the wire frame is genericised. |
 
 A failing **live query during recomputation** (after subscribe)
 produces no frame at all: the subscription keeps its last sent
@@ -804,6 +809,13 @@ behaviour (resume success, coalescing, closes).
 | `sessionTtlMs` | 600000 | how long a disconnected session can resume |
 | `idempotencyCacheSize` | 1000 entries | dedupe window (in-memory) |
 | `maxSubscriptionsPerHello` | 100 | piggyback/bootstrap cap; excess get per-subscription errors |
+| `maxSubscriptionsPerSession` | 100 | live subscriptions per session (subscribe + piggyback); excess get `error(bad_request, "too many subscriptions")` with the subscription id; re-subscribing an existing id does not count |
+| `maxFrameBytes` | 65536 | inbound WebSocket frame cap (ws `maxPayload`); a larger frame closes the socket with 1009, session retained for resume |
+| `helloTimeoutMs` | 10000 | a socket that has not sent `hello` within this long is closed with 4408 (`hello timeout`); `<= 0` disables |
+| `rateLimit` | `{ actionsPerSec: 30, burst: 60 }` | per-session token bucket for actions; over the limit the action never runs and the client gets `error(rate_limited)` with the action id, socket stays open. For 1 s after `welcome` the bucket holds an extra `burst` tokens, so an outbox flush after a reconnect is not throttled to a trickle. `actionsPerSec <= 0` disables |
+| `maxSessions` / `maxSessionsPerUser` | no cap | when a new session would exceed the cap, the oldest disconnected session is evicted first (its resume token stops working); if every session is connected the cap is exceeded rather than refusing the hello. Per-user counts by the `auth` user id (`id`/`sub`); anonymous sessions are not counted |
+| `exposeErrors` | `false` | dev only: genericised wire errors carry the original handler message instead of `internal error` / `not allowed` (still with `errorId`); never enable in production |
+| `onHandlerError` | `console.error` | called as `onHandlerError(error, ctx, errorId)` for every non-`RestlessError` throw that is genericised into a wire error |
 | `batchWindowMs` / `maxBatchWindowMs` | 4 / 50 | coalescing window; negative server value disables batching |
 | `maxBatchFrames` / `maxBatchBytes` | 100 / 256 KiB | early batch flush; the byte count is an estimate (queued JSON lengths), so flush points are approximate |
 | `compressionThresholdBytes` | 1024 | `compressed`-frame and HTTP bootstrap/edge encoding threshold; `Infinity`/negative disables |
@@ -813,9 +825,9 @@ behaviour (resume success, coalescing, closes).
 | `bootstrapCorsOrigin` | `*` | bootstrap CORS (`false` = none) |
 | `edgeHistorySize` | 100 per variant | `bootSeq` diff-catchup window |
 
-There is no limit on plain `subscribe` count, action rate,
-frame size (beyond `ws` defaults), or id/name/key length in the
-reference server.
+There is no limit on id/name/key length in the reference server.
+Plain `subscribe` count, action rate, frame size, hello wait and
+session count are all capped by the options above.
 
 ## Companion packages
 

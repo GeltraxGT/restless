@@ -209,10 +209,20 @@ every fix below documents what the code already does.
    recover via resume (the gap is recorded as applied); only a
    fresh subscribe heals it. The applyPatch-failure path does
    re-subscribe; the no-server-data path does not.
+   **Fixed (FIX.md item 7):** the no-server-data path now uses
+   the same recovery as the applyPatch-failure path — mark the
+   subscription not-server-known and re-subscribe it, debounced
+   to once per connection. Unknown ids are still dropped (with
+   `lastSeq` advancing, as SPEC.md states).
 7. **No hello timeout or max frame size** in the reference server
    (`ws` defaults only) — a slow-loris / oversized-frame exposure
-   worth a deliberate limit. (Heartbeat: fixed, see SPEC.md
-   "Liveness".)
+   worth a deliberate limit.
+   *Update (FIX.md items 2–3):* hello timeout (`helloTimeoutMs`,
+   default 10 s → close 4408) and max frame size (`maxFrameBytes`,
+   default 64 KiB → close 1009) are now implemented, with a
+   per-session action rate limit and session/subscription caps;
+   see SPEC.md "Limits and defaults". The heartbeat half of this
+   item is fixed in PR #51; see SPEC.md "Liveness".
 8. **Bootstrap duplicate subscription ids** each produce a
    snapshot (piggyback dedupes last-wins); a malformed
    bootstrap entry's error has no `id`, so clients cannot
@@ -224,6 +234,14 @@ every fix below documents what the code already does.
    carry their `message` to the wire as `internal` (and
    authorize throws as `forbidden`). The bridge deliberately
    genericises unknown errors; the core protocol does not.
+   *Fixed (FIX.md item 5):* unknown throws now reach the wire
+   only as `internal` / `"internal error"` (authorize throws as
+   `forbidden` / `"not allowed"`), each with a random `errorId`;
+   the original goes to the new `onHandlerError(error, ctx,
+   errorId)` hook (default `console.error`). `RestlessError`
+   messages pass through unchanged. Dev-only `exposeErrors: true`
+   restores the original message on the wire. The core protocol
+   now matches the bridge. See SPEC.md "Error codes".
 10. **`welcome.rev` protocol comment** in
     `packages/protocol/src/index.ts` says "highest rev among
     snapshots"; the code includes diffs. Comment-only fix for a
@@ -239,11 +257,3 @@ every fix below documents what the code already does.
 - Whether multi-node store/pubsub formats should be promoted
   into SPEC.md as a versioned internal wire, or stay
   implementation detail behind `docs/multi-node.md`.
-
-## Fixed (FIX.md item 7)
-
-Finding 6 above (no-server-data path): it now uses the same
-recovery as the applyPatch-failure path — mark the subscription
-not-server-known and re-subscribe it, debounced to once per
-connection. Unknown ids are still dropped (with `lastSeq`
-advancing, as SPEC.md states).

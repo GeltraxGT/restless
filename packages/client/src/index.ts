@@ -22,7 +22,12 @@
  * - Auto-reconnect with exponential backoff; resume sends
  *   sessionId+lastSeq so the server replays missed frames. If the
  *   server cannot resume, subscriptions are re-created and fresh
- *   snapshots replace the replicas.
+ *   snapshots replace the replicas. A 4408 close (server hello
+ *   timeout) is retryable like any other non-fatal close.
+ * - Rate limiting (FIX.md item 3): an action the server rejects
+ *   with `rate_limited` never ran — it stays in the outbox, its
+ *   promise stays pending, and the client retries it with backoff
+ *   instead of rejecting. The socket stays usable throughout.
  * - Cold start (issue #15): hello piggybacks auth + every current
  *   subscription + the resume token, and snapshots arrive inside
  *   the first `welcome` frame — one round trip after socket open,
@@ -307,6 +312,10 @@ export class RestlessClient {
   private pending = new Map<string, PendingCall>();
   private outbox: OutboxEntry[] = [];
   private pingWaiters = new Map<number, () => void>();
+  /** Backoff for re-flushing after a `rate_limited` error. */
+  private rateLimitRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private rateLimitRetryDelayMs = 250;
+  private static readonly RATE_LIMIT_RETRY_MAX_MS = 5000;
 
   constructor(url: string, options: RestlessClientOptions = {}) {
     this.url = url;
@@ -414,6 +423,10 @@ export class RestlessClient {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.rateLimitRetryTimer) {
+      clearTimeout(this.rateLimitRetryTimer);
+      this.rateLimitRetryTimer = null;
     }
     const socket = this.socket;
     this.socket = null;
@@ -768,10 +781,13 @@ export class RestlessClient {
         // (Re)subscribe everything the server doesn't already know
         // (old server without piggyback, or subs added mid-connect),
         // then flush the outbox (subscribe first so the snapshot
-        // predates our queued actions' diffs).
+        // predates our queued actions' diffs). The server grants a
+        // fresh rate-limit burst after welcome, so reset the retry
+        // backoff before flushing.
         for (const sub of this.subscriptions.values()) {
           if (!sub.serverKnown) this.maybeSubscribe(sub);
         }
+        this.rateLimitRetryDelayMs = 250;
         this.flushOutbox();
         this.onStatus?.("connected");
         this.connectResolve?.();
@@ -835,6 +851,9 @@ export class RestlessClient {
         this.removeFromOutbox(frame.id);
         if (!call) return; // ack for an action restored from storage
         this.pending.delete(frame.id);
+        // The server has capacity again: reset the rate-limit
+        // retry backoff so the next retry (if any) is prompt.
+        this.rateLimitRetryDelayMs = 250;
         this.settleOptimistic(call, dirty);
         // Inside a batch, emits land before ack promises resolve
         // (the batch case emits, then microtasks run), preserving
@@ -847,6 +866,15 @@ export class RestlessClient {
         if (!this.welcomed && (frame.code === "unauthorized" || frame.code === "version")) {
           // Auth/version failures won't fix themselves by retrying.
           this.fatal = true;
+        }
+        // FIX.md item 3: a rate-limited action never ran — keep it
+        // in the outbox and its promise pending, and retry it with
+        // backoff. The socket stays open and usable; only this
+        // action is deferred. (A 4408 close needs no special case:
+        // every non-fatal close reconnects, see handleSocketDown.)
+        if (frame.code === "rate_limited") {
+          this.scheduleRateLimitRetry();
+          return;
         }
         const call = frame.id ? this.pending.get(frame.id) : undefined;
         if (call && frame.id) {
@@ -1182,6 +1210,28 @@ export class RestlessClient {
 
   private flushOutbox(): void {
     for (const entry of [...this.outbox]) this.sendAction(entry);
+  }
+
+  /**
+   * Re-flush the outbox after a `rate_limited` rejection, with
+   * doubling backoff (250 ms → 5 s). Acks reset the delay to
+   * 250 ms, so a draining outbox retries promptly; a timer already
+   * pending is never duplicated. If the socket drops meanwhile the
+   * normal reconnect flush takes over instead.
+   */
+  private scheduleRateLimitRetry(): void {
+    if (this.rateLimitRetryTimer || this.intentionalClose) return;
+    const delay = this.rateLimitRetryDelayMs;
+    this.rateLimitRetryDelayMs = Math.min(
+      RestlessClient.RATE_LIMIT_RETRY_MAX_MS,
+      this.rateLimitRetryDelayMs * 2,
+    );
+    this.rateLimitRetryTimer = setTimeout(() => {
+      this.rateLimitRetryTimer = null;
+      if (this.intentionalClose || !this.connected) return;
+      this.flushOutbox();
+    }, delay);
+    (this.rateLimitRetryTimer as { unref?: () => void }).unref?.();
   }
 
   private removeFromOutbox(id: string): void {

@@ -312,6 +312,65 @@ export interface RestlessServerOptions {
   maxBootstrapBodyBytes?: number;
   /** Max piggybacked/bootstrap subscriptions per request. Default 100. */
   maxSubscriptionsPerHello?: number;
+  /**
+   * Max live subscriptions per session (plain subscribe +
+   * piggybacked). Default 100. Excess gets an error frame
+   * `bad_request` ("too many subscriptions") carrying the
+   * subscription id; the socket stays open.
+   */
+  maxSubscriptionsPerSession?: number;
+  /**
+   * Max inbound WebSocket frame bytes (passed as ws `maxPayload`).
+   * Default 65536 (64 KiB). A larger frame closes the socket with
+   * 1009; the session is retained so the client can resume.
+   */
+  maxFrameBytes?: number;
+  /**
+   * Close a socket that has not sent `hello` within this long,
+   * with code 4408 ("hello timeout"). Default 10000 ms. <= 0
+   * disables the timeout.
+   */
+  helloTimeoutMs?: number;
+  /**
+   * Per-session token bucket for actions. Default
+   * `{ actionsPerSec: 30, burst: 60 }`. Over the limit the server
+   * sends an error frame `rate_limited` carrying the action id and
+   * the socket stays open; the action never runs. For 1 s after
+   * `welcome` the bucket holds an extra `burst` tokens, so an
+   * outbox flush after a reconnect is not throttled to a trickle.
+   * Set `actionsPerSec` <= 0 to disable rate limiting.
+   */
+  rateLimit?: { actionsPerSec: number; burst: number };
+  /**
+   * Max sessions kept at once (connected + disconnected). Default:
+   * no cap. When a new session would exceed the cap, the oldest
+   * disconnected session is evicted first (its resume token stops
+   * working); if every session is connected the cap is exceeded
+   * rather than refusing the hello.
+   */
+  maxSessions?: number;
+  /**
+   * Max sessions per user (same rule as `maxSessions`, counted per
+   * user id from `auth` — `id`/`sub`, else the raw user value).
+   * Anonymous sessions (no usable user id) are not counted.
+   * Default: no cap.
+   */
+  maxSessionsPerUser?: number;
+  /**
+   * Called with the original error whenever a non-RestlessError
+   * throw is genericised into a wire error (actions, live queries,
+   * authorize), together with the handler ctx and the `errorId`
+   * sent to the client. Default: `console.error`.
+   */
+  onHandlerError?: (error: unknown, ctx: HandlerContext, errorId: string) => void;
+  /**
+   * Development only: when true, genericised wire errors carry the
+   * original error's message instead of "internal error" /
+   * "not allowed" (the `errorId` is still attached). Default false.
+   * Never enable in production — handler messages can contain
+   * stack details, SQL, or file paths.
+   */
+  exposeErrors?: boolean;
   /** Edge auto-publish hook for `{ public: true }` live queries. */
   edge?: EdgePublishHook;
   /** Override the snapshot URL template advertised in the welcome
@@ -403,6 +462,13 @@ interface Session {
   batchTimer: ReturnType<typeof setTimeout> | null;
   batchScheduled: boolean;
   persistTimer: ReturnType<typeof setTimeout> | null;
+  /** Token-bucket state for the per-session action rate limit. */
+  rateTokens: number;
+  rateLastRefill: number;
+  /** Until when the post-welcome extra burst applies (ms epoch). */
+  rateBurstUntil: number;
+  /** When the socket last disconnected (ms epoch); null while connected. */
+  disconnectedAt: number | null;
 }
 
 interface Handler {
@@ -482,6 +548,15 @@ export class RestlessServer {
   private readonly bootstrapCorsOrigin: string | false;
   private readonly maxBootstrapBodyBytes: number;
   private readonly maxSubscriptionsPerHello: number;
+  private readonly maxSubscriptionsPerSession: number;
+  private readonly maxFrameBytes: number;
+  private readonly helloTimeoutMs: number;
+  private readonly rateLimitActionsPerSec: number;
+  private readonly rateLimitBurst: number;
+  private readonly maxSessions: number | null;
+  private readonly maxSessionsPerUser: number | null;
+  private readonly onHandlerError: NonNullable<RestlessServerOptions["onHandlerError"]>;
+  private readonly exposeErrors: boolean;
   private readonly edgeHook?: EdgePublishHook;
   private readonly edgeSnapshotUrlTemplate?: string;
   private readonly edgeHistorySize: number;
@@ -526,6 +601,24 @@ export class RestlessServer {
     this.bootstrapCorsOrigin = options.bootstrapCorsOrigin ?? "*";
     this.maxBootstrapBodyBytes = options.maxBootstrapBodyBytes ?? 64 * 1024;
     this.maxSubscriptionsPerHello = Math.max(1, options.maxSubscriptionsPerHello ?? 100);
+    this.maxSubscriptionsPerSession = Math.max(1, options.maxSubscriptionsPerSession ?? 100);
+    this.maxFrameBytes = Math.max(1, options.maxFrameBytes ?? 65536);
+    this.helloTimeoutMs = options.helloTimeoutMs ?? 10000;
+    this.rateLimitActionsPerSec = options.rateLimit?.actionsPerSec ?? 30;
+    this.rateLimitBurst = Math.max(1, options.rateLimit?.burst ?? 60);
+    this.maxSessions =
+      options.maxSessions !== undefined ? Math.max(1, options.maxSessions) : null;
+    this.maxSessionsPerUser =
+      options.maxSessionsPerUser !== undefined ? Math.max(1, options.maxSessionsPerUser) : null;
+    this.onHandlerError =
+      options.onHandlerError ??
+      ((error: unknown, ctx: HandlerContext, errorId: string) => {
+        console.error(
+          `[restless] handler error ${errorId} (session ${ctx.sessionId}):`,
+          error,
+        );
+      });
+    this.exposeErrors = options.exposeErrors === true;
     this.edgeHook = options.edge;
     this.edgeSnapshotUrlTemplate =
       options.edgeSnapshotUrl ?? options.edge?.snapshotUrlTemplate;
@@ -627,6 +720,166 @@ export class RestlessServer {
     try {
       this.onStoreError?.(error, operation);
     } catch { /* a broken error handler must not break the server */ }
+  }
+
+  /* ---------------- error genericisation (FIX.md item 5) ---------------- */
+
+  /**
+   * Turn a non-RestlessError throw into the wire error the client
+   * sees: code `internal`, message "internal error" (or the
+   * original message when `exposeErrors` is on), plus a random
+   * `errorId`. The original error goes to `onHandlerError` under
+   * that id. RestlessError messages pass through unchanged (the
+   * handler chose them as safe to surface); their `errorId`, when
+   * set by checkAuthorize/executeAction below, is carried too.
+   */
+  private toErrorFrame(id: string | undefined, e: unknown, ctx: HandlerContext): ErrorFrame {
+    if (e instanceof RestlessError) {
+      return {
+        type: "error",
+        ...(id !== undefined ? { id } : {}),
+        code: e.code,
+        message: e.message,
+        ...(e.errorId !== undefined ? { errorId: e.errorId } : {}),
+      };
+    }
+    const errorId = randomUUID();
+    this.reportHandlerError(e, ctx, errorId);
+    return {
+      type: "error",
+      ...(id !== undefined ? { id } : {}),
+      code: "internal",
+      message: this.exposeErrors
+        ? (e instanceof Error ? e.message : String(e))
+        : "internal error",
+      errorId,
+    };
+  }
+
+  /** Report an original (pre-genericisation) error to the hook.
+   *  A throwing hook must not break the request it reports on. */
+  private reportHandlerError(error: unknown, ctx: HandlerContext, errorId: string): void {
+    try {
+      this.onHandlerError(error, ctx, errorId);
+    } catch { /* a broken error handler must not break the server */ }
+  }
+
+  /** Message a genericised error carries on the wire (dev override). */
+  private genericMessage(e: unknown, fallback: string): string {
+    if (!this.exposeErrors) return fallback;
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  /* ---------------- socket limits (FIX.md item 3) ---------------- */
+
+  /** Current token-bucket capacity: burst, plus an extra burst for
+   *  1 s after welcome (outbox-flush allowance). */
+  private rateCapacity(session: Session, now: number): number {
+    return this.rateLimitBurst + (now < session.rateBurstUntil ? this.rateLimitBurst : 0);
+  }
+
+  /** Refill the bucket to `now`, clamping to the current capacity
+   *  (so the extra post-welcome burst expires instead of lingering). */
+  private refillRateBucket(session: Session, now: number): void {
+    const capacity = this.rateCapacity(session, now);
+    const elapsedSec = Math.max(0, (now - session.rateLastRefill) / 1000);
+    session.rateTokens = Math.min(
+      capacity,
+      Math.min(session.rateTokens, capacity) + elapsedSec * this.rateLimitActionsPerSec,
+    );
+    session.rateLastRefill = now;
+  }
+
+  /**
+   * Consume one action token. False = over the limit (caller sends
+   * `rate_limited`; the action never runs). Disabled when
+   * `actionsPerSec` <= 0.
+   */
+  private tryConsumeActionToken(session: Session): boolean {
+    if (this.rateLimitActionsPerSec <= 0) return true;
+    const now = Date.now();
+    this.refillRateBucket(session, now);
+    if (session.rateTokens < 1) return false;
+    session.rateTokens -= 1;
+    return true;
+  }
+
+  /** Per-user cap key: `id`/`sub` of an object user, the raw user
+   *  when it is a string, else null (anonymous — not counted). */
+  private userKey(user: unknown): string | null {
+    if (typeof user === "string") return user;
+    if (user && typeof user === "object") {
+      const u = user as { id?: unknown; sub?: unknown };
+      if (typeof u.id === "string" || typeof u.id === "number") return String(u.id);
+      if (typeof u.sub === "string" || typeof u.sub === "number") return String(u.sub);
+    }
+    return null;
+  }
+
+  /** Drop a session from every index and stop its timers. Only
+   *  ever called for disconnected sessions (see enforceSessionCaps). */
+  private evictSession(session: Session): void {
+    if (session.expiryTimer) {
+      clearTimeout(session.expiryTimer);
+      session.expiryTimer = null;
+    }
+    if (session.persistTimer) {
+      clearTimeout(session.persistTimer);
+      session.persistTimer = null;
+    }
+    if (session.coalesceTimer) clearTimeout(session.coalesceTimer);
+    if (session.batchTimer) clearTimeout(session.batchTimer);
+    this.sessions.delete(session.id);
+    if (this.sessionsByToken.get(session.resumeToken) === session) {
+      this.sessionsByToken.delete(session.resumeToken);
+    }
+    const store = this.stores.session;
+    if (store) {
+      void store.delete(session.id).catch((e) => this.storeError(e, "session.delete"));
+    }
+  }
+
+  /** Oldest disconnected session, optionally of one user only. */
+  private oldestDisconnected(userKey: string | null): Session | undefined {
+    let oldest: Session | undefined;
+    for (const session of this.sessions.values()) {
+      if (session.socket || session.disconnectedAt === null) continue;
+      if (userKey !== null && this.userKey(session.user) !== userKey) continue;
+      if (!oldest || (session.disconnectedAt as number) < (oldest.disconnectedAt as number)) {
+        oldest = session;
+      }
+    }
+    return oldest;
+  }
+
+  /**
+   * Enforce `maxSessions` / `maxSessionsPerUser` before creating a
+   * fresh session: evict the oldest disconnected session (that
+   * user's, for the per-user cap) while over the cap. If every
+   * session is connected there is nothing to evict and the cap is
+   * exceeded rather than refusing the hello.
+   */
+  private enforceSessionCaps(user: unknown): void {
+    if (this.maxSessions !== null) {
+      while (this.sessions.size >= this.maxSessions) {
+        const victim = this.oldestDisconnected(null);
+        if (!victim) break;
+        this.evictSession(victim);
+      }
+    }
+    const key = this.userKey(user);
+    if (this.maxSessionsPerUser !== null && key !== null) {
+      let count = 0;
+      for (const session of this.sessions.values()) {
+        if (this.userKey(session.user) === key) count++;
+      }
+      while (count >= this.maxSessionsPerUser) {
+        const victim = this.oldestDisconnected(key);
+        if (!victim) break;
+        this.evictSession(victim);
+        count--;
+      }
+    }
   }
 
   /* ---------------- registration ---------------- */
@@ -802,10 +1055,18 @@ export class RestlessServer {
       return fail(404, "not_found", `no such debug route: ${method} ${url.pathname}`);
     } catch (e) {
       if (e instanceof RestlessError) {
-        const status = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, conflict: 409, version: 400, internal: 500 }[e.code] ?? 500;
+        const status = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, conflict: 409, version: 400, internal: 500, rate_limited: 429 }[e.code] ?? 500;
         return fail(status, e.code, e.message);
       }
-      return fail(500, "internal", e instanceof Error ? e.message : "internal error");
+      // Unknown handler error: never leak its message over HTTP
+      // either (same rule as the wire — FIX.md item 5).
+      const errorId = randomUUID();
+      this.reportHandlerError(
+        e,
+        { user: this.debugOpts?.user ?? null, sessionId: "debug" },
+        errorId,
+      );
+      return fail(500, "internal", this.genericMessage(e, "internal error"));
     }
   }
 
@@ -1253,7 +1514,9 @@ export class RestlessServer {
   /** Attach the WebSocket upgrade handler to an existing http server. */
   attach(httpServer: HttpServer, path: string = this.defaultPath): this {
     if (!this.wss) {
-      this.wss = new WebSocketServer({ noServer: true });
+      // maxPayload caps inbound frames (FIX.md item 3); an
+      // oversized frame closes the socket with 1009.
+      this.wss = new WebSocketServer({ noServer: true, maxPayload: this.maxFrameBytes });
       this.wss.on("connection", (socket) => this.onConnection(socket));
     }
     if (this.attachedTo.has(httpServer)) return this;
@@ -1462,7 +1725,7 @@ export class RestlessServer {
         response.snapshots.push({ id: sub.id, query: sub.query, args: clone(sub.args ?? {}), data, rev });
         response.rev = Math.max(response.rev, rev);
       } catch (e) {
-        response.errors.push(this.toErrorFrame(sub.id, e));
+        response.errors.push(this.toErrorFrame(sub.id, e, { user, sessionId: "bootstrap" }));
       }
     }
     sendJson(200, response);
@@ -1487,12 +1750,6 @@ export class RestlessServer {
     if (!handler) throw new RestlessError("not_found", `unknown live query "${query}"`);
     await this.checkAuthorize(handler, ctx, args);
     return clone((await handler.fn(clone(args ?? {}), ctx)) ?? null);
-  }
-
-  private toErrorFrame(id: string | undefined, e: unknown): ErrorFrame {
-    return e instanceof RestlessError
-      ? { type: "error", ...(id !== undefined ? { id } : {}), code: e.code, message: e.message }
-      : { type: "error", ...(id !== undefined ? { id } : {}), code: "internal", message: e instanceof Error ? e.message : "internal error" };
   }
 
   async close(): Promise<void> {
@@ -1536,6 +1793,18 @@ export class RestlessServer {
     // Frames on one connection are handled strictly in arrival order,
     // so pipelined actions cannot overtake each other.
     let chain: Promise<void> = Promise.resolve();
+    // FIX.md item 3: a socket that never says hello is closed with
+    // 4408 after helloTimeoutMs (<= 0 disables the timeout).
+    let helloTimer: ReturnType<typeof setTimeout> | null = null;
+    if (this.helloTimeoutMs > 0) {
+      helloTimer = setTimeout(() => {
+        helloTimer = null;
+        if (!helloDone) {
+          try { socket.close(4408, "hello timeout"); } catch { /* ignore */ }
+        }
+      }, this.helloTimeoutMs);
+      helloTimer.unref?.();
+    }
 
     socket.on("message", (raw) => {
       chain = chain.then(async () => {
@@ -1550,6 +1819,10 @@ export class RestlessServer {
         try {
           if (frame.type === "hello") {
             if (helloDone) throw new RestlessError("bad_request", "duplicate hello");
+            if (helloTimer) {
+              clearTimeout(helloTimer);
+              helloTimer = null;
+            }
             session = await this.handleHello(socket, frame);
             helloDone = session !== null;
             return;
@@ -1567,8 +1840,13 @@ export class RestlessServer {
     });
 
     socket.on("close", () => {
+      if (helloTimer) {
+        clearTimeout(helloTimer);
+        helloTimer = null;
+      }
       if (session && session.socket === socket) {
         session.socket = null;
+        session.disconnectedAt = Date.now();
         // Queued batch frames become replay-buffer frames so a
         // resume delivers them in seq order.
         this.flushBatch(session);
@@ -1678,6 +1956,7 @@ export class RestlessServer {
     if (!session) {
       // Fresh session (also when resume was impossible: client
       // re-subscribes and gets fresh snapshots).
+      this.enforceSessionCaps(user);
       session = {
         id: randomUUID(),
         resumeToken: randomUUID(),
@@ -1694,6 +1973,10 @@ export class RestlessServer {
         batchTimer: null,
         batchScheduled: false,
         persistTimer: null,
+        rateTokens: this.rateLimitBurst,
+        rateLastRefill: Date.now(),
+        rateBurstUntil: 0,
+        disconnectedAt: null,
       };
       this.sessions.set(session.id, session);
       this.sessionsByToken.set(session.resumeToken, session);
@@ -1748,6 +2031,13 @@ export class RestlessServer {
           current.query === piggy.query &&
           deepEqual(current.args, piggy.args ?? {})
         ) {
+          continue;
+        }
+        if (!current && session.subscriptions.size >= this.maxSubscriptionsPerSession) {
+          subscriptionErrors.push({
+            type: "error", id: piggy.id, code: "bad_request",
+            message: "too many subscriptions",
+          });
           continue;
         }
         try {
@@ -1808,12 +2098,22 @@ export class RestlessServer {
           snapshots.push(snapshot);
           snapshottedIds.add(piggy.id);
         } catch (e) {
-          subscriptionErrors.push(this.toErrorFrame(piggy.id, e));
+          subscriptionErrors.push(this.toErrorFrame(piggy.id, e, {
+            user: session.user, sessionId: session.id,
+          }));
         }
       }
     }
 
     session.socket = socket;
+    session.disconnectedAt = null;
+    // FIX.md item 3: a full bucket plus an extra burst for 1 s after
+    // welcome, so an outbox flush after a reconnect is not throttled
+    // to a trickle. Refills (and the post-window clamp) happen in
+    // tryConsumeActionToken.
+    session.rateTokens = this.rateLimitBurst * 2;
+    session.rateLastRefill = Date.now();
+    session.rateBurstUntil = Date.now() + 1000;
     const extended =
       frame.capabilities !== undefined ||
       frame.subscriptions !== undefined ||
@@ -1912,6 +2212,10 @@ export class RestlessServer {
       batchTimer: null,
       batchScheduled: false,
       persistTimer: null,
+      rateTokens: this.rateLimitBurst,
+      rateLastRefill: Date.now(),
+      rateBurstUntil: 0,
+      disconnectedAt: null,
     };
   }
 
@@ -1975,6 +2279,12 @@ export class RestlessServer {
         return;
       }
       case "subscribe": {
+        // FIX.md item 3: per-session subscription cap (re-subscribing
+        // an existing id does not count against it).
+        if (!session.subscriptions.has(frame.id) && session.subscriptions.size >= this.maxSubscriptionsPerSession) {
+          this.sendError(session, frame.id, new RestlessError("bad_request", "too many subscriptions"));
+          return;
+        }
         const ctx = { user: session.user, sessionId: session.id };
         const data = await this.evaluateLive(frame.query, frame.args ?? {}, ctx);
         const handler = this.liveHandlers.get(frame.query);
@@ -2049,6 +2359,13 @@ export class RestlessServer {
         return;
       }
       case "action": {
+        // FIX.md item 3: per-session token bucket. Over the limit
+        // the action never runs; the client gets `rate_limited`
+        // with the action id and the socket stays open.
+        if (!this.tryConsumeActionToken(session)) {
+          this.sendError(session, frame.id, new RestlessError("rate_limited", "rate limited"));
+          return;
+        }
         const ctx = { user: session.user, sessionId: session.id };
         let result: unknown;
         try {
@@ -2078,7 +2395,12 @@ export class RestlessServer {
       ok = await handler.authorize(ctx, clone(args ?? {}));
     } catch (e) {
       if (e instanceof RestlessError) throw e;
-      throw new RestlessError("forbidden", e instanceof Error ? e.message : "forbidden");
+      // FIX.md item 5: an authorize throw must not leak its
+      // message — the client sees "not allowed" + errorId, the
+      // original goes to onHandlerError under that id.
+      const errorId = randomUUID();
+      this.reportHandlerError(e, ctx, errorId);
+      throw new RestlessError("forbidden", this.genericMessage(e, "not allowed"), errorId);
     }
     if (!ok) throw new RestlessError("forbidden", "not allowed");
   }
@@ -2103,12 +2425,12 @@ export class RestlessServer {
     await this.checkAuthorize(handler, ctx, args);
 
     const run = async (): Promise<unknown> => {
-      try {
-        return clone((await handler.fn(clone(args ?? {}), ctx)) ?? null);
-      } catch (e) {
-        if (e instanceof RestlessError) throw e;
-        throw new RestlessError("internal", e instanceof Error ? e.message : "action failed");
-      }
+      // The original error propagates to in-process callers
+      // (runAction/act, and the bridge, which genericises it at
+      // its own boundary). Only the wire frame is genericised —
+      // see toErrorFrame — so a programmatic caller still sees the
+      // real failure (and the stores test depends on it).
+      return clone((await handler.fn(clone(args ?? {}), ctx)) ?? null);
     };
 
     if (!idempotencyKey) return run();
@@ -2245,14 +2567,18 @@ export class RestlessServer {
 
   private sendError(session: Session, id: string | undefined, e: unknown): void {
     this.flushBatch(session); // errors must not overtake queued data
-    this.sendRaw(session, this.toErrorFrame(id, e));
+    this.sendRaw(session, this.toErrorFrame(id, e, { user: session.user, sessionId: session.id }));
   }
 
   private sendSocketError(socket: WebSocket, id: string | undefined, e: unknown): void {
+    // Pre-hello errors carry no handler ctx, so a non-RestlessError
+    // (e.g. unparseable JSON) is genericised without an errorId or
+    // hook call — no handler was involved. RestlessError passes
+    // through unchanged, as everywhere.
     const frame: ErrorFrame =
       e instanceof RestlessError
         ? { type: "error", ...(id !== undefined ? { id } : {}), code: e.code, message: e.message }
-        : { type: "error", ...(id !== undefined ? { id } : {}), code: "internal", message: e instanceof Error ? e.message : "internal error" };
+        : { type: "error", ...(id !== undefined ? { id } : {}), code: "internal", message: "internal error" };
     this.recordFrame("out", frame);
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
   }
