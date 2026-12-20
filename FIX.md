@@ -12,27 +12,29 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 | # | Item | Severity | Status |
 |---|------|----------|--------|
 | 1 | Session takeover with only a sessionId | critical | **merged** (PR #44, `ff5e345`) |
-| 2 | No heartbeat / dead-link detection | critical | **PR #46**, merge it |
-| 3 | No frame-size limit, hello timeout, rate limit, session caps | security | **PR (this branch)** |
-| 4 | `authorize` never re-checked (#40.4) | security | **done in PR #59** |
-| 5 | Handler error messages leak to clients (#40.9) | security | **PR (this branch)** |
-| 6 | App not told when its session is new | reliability | **done in PR #59** |
-| 7 | Client advances `lastSeq` past dropped diffs (#40.6) | correctness | **PR #49** |
-| 8 | Outbox flushes before replay is applied (#40.3) | correctness | **done in PR #59** (option (b)) |
-| 9 | `bootSeq` catchup diff jumps the batch queue (#40.2) | correctness | **PR #49** |
-| 10 | `Infinity` serialises as `null` in capabilities (#40.1) | bug | **PR #49** |
-| 11 | Bootstrap duplicate ids / error without id (#40.8) | bug | **PR #49** |
-| 12 | Piggyback flag ignored (#40.5) | spec | **PR #49** (blessed) |
-| 13 | Outbox replays every stale action (no "latest wins") | network UX | **done — PR #50** |
-| 14 | Reconnect backoff has no jitter; ignores `online` | network UX | **done — PR #50** |
-| 15 | Sync compression blocks the event loop | scale | **done — PR (this branch)** |
-| 16 | Live query recomputed per subscriber | scale | **done — PR (this branch)** |
-| 17 | `welcome.rev` comment wrong (#40.10) | docs | **PR #49** |
+| 2 | No heartbeat / dead-link detection | critical | **merged** (PR #51, superseding #46) |
+| 3 | No frame-size limit, hello timeout, rate limit, session caps | security | **merged** (PR #54, superseding #52) |
+| 4 | `authorize` never re-checked (#40.4) | security | **merged** (PR #59, superseding #57) |
+| 5 | Handler error messages leak to clients (#40.9) | security | **merged** (PR #54, superseding #52) |
+| 6 | App not told when its session is new | reliability | **merged** (PR #59, superseding #57) |
+| 7 | Client advances `lastSeq` past dropped diffs (#40.6) | correctness | **merged** (PR #56, superseding #49) |
+| 8 | Outbox flushes before replay is applied (#40.3) | correctness | **merged** (PR #59, superseding #57) (option (b)) |
+| 9 | `bootSeq` catchup diff jumps the batch queue (#40.2) | correctness | **merged** (PR #56, superseding #49) |
+| 10 | `Infinity` serialises as `null` in capabilities (#40.1) | bug | **merged** (PR #56, superseding #49) |
+| 11 | Bootstrap duplicate ids / error without id (#40.8) | bug | **merged** (PR #56, superseding #49) |
+| 12 | Piggyback flag ignored (#40.5) | spec | **merged** (PR #56, superseding #49) (blessed) |
+| 13 | Outbox replays every stale action (no "latest wins") | network UX | **merged** (PR #55, superseding #50) |
+| 14 | Reconnect backoff has no jitter; ignores `online` | network UX | **merged** (PR #55, superseding #50) |
+| 15 | Sync compression blocks the event loop | scale | **merged** (PR #58, superseding #53) |
+| 16 | Live query recomputed per subscriber | scale | **merged** (PR #58, superseding #53) |
+| 17 | `welcome.rev` comment wrong (#40.10) | docs | **merged** (PR #56, superseding #49) |
 | 18 | Not published to npm (#29) | release | owner step |
 
-**Merge order:** #44 → #46 → the rest. PR #45 (hide docs) removes SPEC.md, which
-most items below update. Merge #45 last, or keep SPEC.md public. Conformance
-vectors also cite it.
+**Merge order (done):** #44 → #51 (heartbeat, superseding #46) → #54 → #55 → #56 → #58 → #59.
+**Decision on PR #45 (hide docs): NOT merged — SPEC.md stays public.** Every item
+above updates SPEC.md and the conformance vectors cite it, so hiding the docs would
+have broken the spec-first workflow. PR #45 stays closed/unmerged. Conformance
+vectors also cite SPEC.md.
 
 ---
 
@@ -40,9 +42,9 @@ vectors also cite it.
 A `hello` with only `sessionId` resumed that session and replaced its user. Now a resume requires
 `resumeToken` and the same user. **Status:** merged as PR #44 (`ff5e345`, 2026-12-20).
 
-## 2. Heartbeat: PR #46
+## 2. Heartbeat: PR #46 → merged as PR #51
 Dead links (no FIN) were never noticed. Now the server sends ws pings and terminates dead
-sockets, and the client pings after a silence and reconnects on timeout. **Action:** merge #46.
+sockets, and the client pings after a silence and reconnects on timeout. **Status:** merged as PR #51 (`459cdb2`, 2026-12-20), superseding #46 (whose branch got a bad replay push and was closed unmerged; identical content on a clean branch).
 
 ---
 
