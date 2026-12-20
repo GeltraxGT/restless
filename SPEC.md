@@ -65,9 +65,25 @@ the server is the authority and diffs flow one way.
   ignores the extra hello fields and the client falls back to
   plain `subscribe` frames. Negotiated data frames also carry
   `rev`, a server-wide monotonic revision (see Bootstrap).
-- There is no server-side hello timeout, heartbeat, or frame-size
-  limit configured by the reference server (the `ws` library
-  defaults apply); liveness is the client's `ping` (see below).
+- **Liveness (heartbeat).** A link can die without a close (Wi-Fi
+  lost, NAT timeout), so neither side waits for one:
+  - *Server:* every `heartbeatMs` (default 15000, 0 = off) it sends
+    a WebSocket-level ping. A socket that answered neither that ping
+    (pong) nor with any frame by the next tick is terminated. Its
+    session is kept and is resumable as after any disconnect.
+  - *Client:* any server frame proves the link is up. After
+    `heartbeatMs` (default 15000) of silence the client sends a
+    `ping` frame. After `heartbeatTimeoutMs` (default 2× heartbeatMs)
+    of silence it drops the socket and reconnects/resumes; pending
+    actions stay in the outbox and are deduped by idempotency key.
+    A busy link sends no extra pings. Browser clients also ping
+    straight away when the tab becomes visible or the network
+    comes back (background timers are throttled).
+  - Browsers answer WebSocket pings automatically, so
+    non-reference clients get server-side detection for free.
+- There is no server-side hello timeout or frame-size limit
+  configured by the reference server (the `ws` library defaults
+  apply).
 
 ## Client → server frames
 

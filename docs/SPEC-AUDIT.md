@@ -188,15 +188,15 @@ every fix below documents what the code already does.
    recover via resume (the gap is recorded as applied); only a
    fresh subscribe heals it. The applyPatch-failure path does
    re-subscribe; the no-server-data path does not.
-7. **No hello timeout, heartbeat, or max frame size** in the
-   reference server (`ws` defaults only) — a slow-loris /
-   oversized-frame exposure worth a deliberate limit.
+7. **No hello timeout or max frame size** in the reference server
+   (`ws` defaults only) — a slow-loris / oversized-frame exposure
+   worth a deliberate limit.
    *Update (FIX.md items 2–3):* hello timeout (`helloTimeoutMs`,
    default 10 s → close 4408) and max frame size (`maxFrameBytes`,
    default 64 KiB → close 1009) are now implemented, with a
    per-session action rate limit and session/subscription caps;
    see SPEC.md "Limits and defaults". The heartbeat half of this
-   item is PR #46.
+   item is fixed in PR #51; see SPEC.md "Liveness".
 8. **Bootstrap duplicate subscription ids** each produce a
    snapshot (piggyback dedupes last-wins); a malformed
    bootstrap entry's error has no `id`, so clients cannot
