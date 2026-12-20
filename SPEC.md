@@ -254,13 +254,23 @@ bulk snapshot substitution.
   affected subscription with its final state; ack promises resolve
   after those emits. Only sent to clients that negotiated `batch`.
 - `compressed` wraps one data frame (welcome/batch/snapshot/diff/
-  ack): zlib (RFC 1950, Node `deflateSync` default level) +
+  ack): zlib (RFC 1950, Node `deflate` default level) +
   standard padded base64 of the inner frame's JSON text, `seq`
   equal to the inner frame's. Only for negotiated
   `compression: "zlib"`, only when the inner JSON is at/above
   the server threshold in **bytes** (default 1024), and only
   when the whole `compressed` frame's text is shorter than the
-  inner text. Replay frames are compressed individually under
+  inner text. Compression runs on the libuv threadpool (async
+  zlib), never on the event loop; outbound writes are chained
+  per session so `seq` order on the wire is unchanged, and
+  byte-identical payloads are compressed once and reused from a
+  bounded cache (`compressionCacheMaxEntries` / `compressionCacheMaxBytes`;
+  counters via `server.compressionStats()`). When a session
+  already has `maxPendingCompressions` (default 8) compressions
+  queued, further large frames go out uncompressed rather than
+  queueing behind the threadpool. The edge handler likewise
+  compresses chunks with async zlib and caches the bytes per
+  (chunk hash, encoding). Replay frames are compressed individually under
   the new session's negotiation. Error/pong frames are never
   batched or compressed, and a `compressed` frame never wraps
   another `compressed` frame. There is no gzip/brotli variant
@@ -456,6 +466,26 @@ during recomputation keeps the last state and sends nothing.
 Recomputation is deliberately simple — there is no incremental
 view maintenance — so live functions should be cheap or cached
 by the application.
+
+**Shared live queries (`{ shared: true }`):** a query registered
+with `server.live(name, fn, { shared: true })` is recomputed
+once per (query, canonical args) per publish pass, and the result
+is reused for every subscriber of that variant; subscribers whose
+last-sent value was identical share one diff computation. Only
+mark a query shared when its value is identical for every
+viewer: the handler runs once per pass with a neutral context
+(`{ user: null, sessionId: "shared" }`), never with one
+subscriber's user, so a handler that reads `ctx.user` cannot leak
+one subscriber's data to the others. `authorize` is unchanged —
+it still runs per subscription, with the real context, at
+subscribe time. Without `shared: true` (the default) every
+subscription is recomputed and diffed on its own, exactly as
+before; subscribe-time snapshots are also still evaluated per
+subscription. A shared patch is only reused while the
+subscription's last-sent value still equals the base it was
+computed from and its latest state is still the shared result —
+otherwise the server diffs fresh, so a stale patch can never
+corrupt a client replica.
 
 ### Ordering guarantees
 
@@ -790,6 +820,8 @@ behaviour (resume success, coalescing, closes).
 | `batchWindowMs` / `maxBatchWindowMs` | 4 / 50 | coalescing window; negative server value disables batching |
 | `maxBatchFrames` / `maxBatchBytes` | 100 / 256 KiB | early batch flush; the byte count is an estimate (queued JSON lengths), so flush points are approximate |
 | `compressionThresholdBytes` | 1024 | `compressed`-frame and HTTP bootstrap/edge encoding threshold; `Infinity`/negative disables |
+| `compressionCacheMaxEntries` / `compressionCacheMaxBytes` | 64 / 16 MiB | bounded LRU for compressed payloads, keyed by encoding + exact payload bytes |
+| `maxPendingCompressions` | 8 | per-session queued compressions at which large frames go out uncompressed instead |
 | `bulkSnapshotRatio` / `bulkSnapshotMinBytes` | 0.85 / 512 | diff→snapshot substitution (frame JSON lengths compared) |
 | `backpressureBytes` / `hardBackpressureBytes` / `coalesceMaxMs` | 1 MiB / 16 MiB / 1000 | diff coalescing and 1013 close |
 | `maxBootstrapBodyBytes` | 64 KiB | bootstrap 413 cap |

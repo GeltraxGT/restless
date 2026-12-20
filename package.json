@@ -14,6 +14,7 @@
     "demo": "node apps/demo/dist/server.js",
     "bench:lownet": "node bench/lownet.mjs",
     "bench:fixes": "node bench/fixes.mjs",
+    "bench:scale": "node bench/scale.mjs",
     "bench:cdn": "node bench/cdn.mjs",
     "pack:check": "node scripts/pack-check.mjs",
     "conformance": "node conformance/run.mjs"

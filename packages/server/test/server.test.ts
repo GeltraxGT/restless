@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { createServer, get } from "node:http";
+import { inflateSync } from "node:zlib";
 import { WebSocket } from "ws";
 import { applyPatch, type ServerFrame } from "@geltraxgt/restless-protocol";
 import {
@@ -765,5 +766,264 @@ test("frameLog option records without debug endpoint, bounded", async () => {
     server.clearFrameLog();
     assert.deepStrictEqual(server.frameLog(), []);
     assert.strictEqual(server.exportFrameLog(), "");
+  });
+});
+
+/* ---------------- FIX.md items 15 + 16 ---------------- */
+
+/** Inflate `compressed` frames so tests can assert on inner frames. */
+function inflated(raw: Raw): ServerFrame[] {
+  return raw.frames.map((f) => {
+    if (f.type === "compressed") {
+      return JSON.parse(inflateSync(Buffer.from(f.data, "base64")).toString()) as ServerFrame;
+    }
+    return f;
+  });
+}
+
+/** Poll until the clients have collectively received n frames of a type. */
+async function waitForFrameCount(
+  clients: Raw[],
+  type: string,
+  n: number,
+  timeoutMs = 10000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const count = clients.reduce(
+      (sum, c) => sum + inflated(c).filter((f) => f.type === type).length,
+      0,
+    );
+    if (count >= n) return;
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${n} ${type} frames; got ${count}`);
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+test("item15: async compression keeps seq order across a burst of large frames", async () => {
+  const big = (n: number) => ({
+    rows: Array.from({ length: 300 }, (_, i) => ({ id: i, text: `rev-${n}-` + "x".repeat(60) })),
+  });
+  const state = { doc: big(0) };
+  const server = createRestlessServer({ compressionThresholdBytes: 256 });
+  server.live("doc", () => state.doc);
+  await withServer(server, async (url) => {
+    const raw = new Raw(url);
+    await raw.open();
+    raw.send({ type: "hello", protocol: 1, capabilities: { compression: "zlib" } });
+    await raw.waitFor((f) => f.type === "welcome");
+    raw.send({ type: "subscribe", id: "s1", query: "doc", args: {} });
+    await raw.waitFor((f) => f.type === "snapshot" || f.type === "compressed", "snapshot");
+    // Fire 5 large publishes without waiting for delivery: with sync
+    // compression this would block the loop for the whole burst; with
+    // async compression the frames queue on the per-session chain.
+    for (let n = 1; n <= 5; n++) {
+      state.doc = big(n);
+      await server.publish();
+    }
+    await waitForFrameCount([raw], "diff", 5);
+    const frames = inflated(raw);
+    const compressed = raw.frames.filter((f) => f.type === "compressed");
+    assert.ok(compressed.length >= 6, `expected snapshot + 5 diffs compressed, got ${compressed.length}`);
+    const seqs = frames
+      .filter((f) => typeof (f as { seq?: number }).seq === "number")
+      .map((f) => (f as { seq: number }).seq);
+    for (let i = 1; i < seqs.length; i++) {
+      assert.ok(seqs[i] > seqs[i - 1], `seqs strictly increasing: ${seqs.join(",")}`);
+    }
+    let data: unknown = null;
+    for (const f of frames) {
+      if (f.type === "snapshot") data = f.data;
+      else if (f.type === "diff") data = applyPatch(data, f.patch);
+    }
+    assert.deepStrictEqual(data, big(5), "replica converges on the latest state");
+    raw.close();
+  });
+});
+
+test("item15: resume replay reuses cached compressed bytes", async () => {
+  const big = { rows: Array.from({ length: 200 }, (_, i) => ({ id: i, text: "repetitive text ".repeat(4) })) };
+  const server = createRestlessServer({ compressionThresholdBytes: 256 });
+  server.live("big", () => big);
+  await withServer(server, async (url) => {
+    const first = new Raw(url);
+    await first.open();
+    first.send({ type: "hello", protocol: 1, capabilities: { compression: "zlib" } });
+    const welcome = await first.waitFor((f) => f.type === "welcome");
+    const sessionId = welcome.type === "welcome" ? welcome.sessionId : "";
+    const resumeToken = welcome.type === "welcome" ? welcome.resumeToken : "";
+    first.send({ type: "subscribe", id: "s1", query: "big", args: {} });
+    await first.waitFor((f) => f.type === "compressed", "compressed snapshot");
+    // (The extended welcome is itself large enough to compress at
+    // this threshold, so assert deltas, not absolute counts.)
+    const before = server.compressionStats();
+    first.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Resume claiming nothing received: the buffered snapshot replays
+    // byte-identically, so it must come from the cache, not a recompress.
+    const second = new Raw(url);
+    await second.open();
+    second.send({ type: "hello", protocol: 1, sessionId, lastSeq: 0, resumeToken, capabilities: { compression: "zlib" } });
+    const welcome2 = await second.waitFor((f) => f.type === "welcome");
+    assert.strictEqual(welcome2.type === "welcome" && welcome2.resumed, true);
+    // The replayed snapshot must arrive (the resumed welcome goes
+    // out plain: its compressed wrapper is bigger than the 311-byte
+    // welcome itself, so the "only when smaller" rule keeps it raw).
+    await waitForFrameCount([second], "snapshot", 1);
+    const after = server.compressionStats();
+    assert.strictEqual(after.wsCacheHits, before.wsCacheHits + 1, "replay reused cached bytes");
+    assert.ok(
+      after.wsCompressions <= before.wsCompressions + 1,
+      "replayed snapshot did not recompress (only the new welcome may)",
+    );
+    second.close();
+  });
+});
+
+test("item15: maxPendingCompressions: 0 sends large frames uncompressed, still in order", async () => {
+  const big = { rows: Array.from({ length: 200 }, (_, i) => ({ id: i, text: "repetitive text ".repeat(4) })) };
+  const server = createRestlessServer({ compressionThresholdBytes: 256, maxPendingCompressions: 0 });
+  server.live("big", () => big);
+  await withServer(server, async (url) => {
+    const raw = new Raw(url);
+    await raw.open();
+    raw.send({ type: "hello", protocol: 1, capabilities: { compression: "zlib" } });
+    await raw.waitFor((f) => f.type === "welcome");
+    raw.send({ type: "subscribe", id: "s1", query: "big", args: {} });
+    const snapshot = await raw.waitFor((f) => f.type === "snapshot", "uncompressed snapshot");
+    assert.deepStrictEqual(snapshot.type === "snapshot" && snapshot.data, big);
+    assert.strictEqual(raw.frames.filter((f) => f.type === "compressed").length, 0);
+    assert.ok(server.compressionStats().wsUncompressedDueToBacklog >= 1);
+    raw.close();
+  });
+});
+
+test("item16: shared query runs the handler once for 100 subscribers", async () => {
+  let calls = 0;
+  let rev = 0;
+  const server = createRestlessServer();
+  server.live("board", () => { calls++; return { rev }; }, { shared: true });
+  await withServer(server, async (url) => {
+    const clients: Raw[] = [];
+    for (let i = 0; i < 10; i++) {
+      const c = new Raw(url);
+      await c.open();
+      await c.hello();
+      clients.push(c);
+    }
+    for (const c of clients) {
+      for (let k = 0; k < 10; k++) c.send({ type: "subscribe", id: `s${k}`, query: "board", args: {} });
+    }
+    await waitForFrameCount(clients, "snapshot", 100);
+    assert.strictEqual(calls, 100, "subscribe still evaluates per subscription");
+    calls = 0;
+    rev = 1;
+    await server.publish();
+    await waitForFrameCount(clients, "diff", 100);
+    assert.strictEqual(calls, 1, "one handler run for 100 subscribers");
+    for (const c of clients) {
+      let data: unknown = { rev: 0 };
+      for (const f of c.frames) {
+        if (f.type === "snapshot") data = f.data;
+        else if (f.type === "diff") data = applyPatch(data, f.patch);
+      }
+      assert.deepStrictEqual(data, { rev: 1 }, "every subscriber converges");
+    }
+    clients.forEach((c) => c.close());
+  });
+});
+
+test("item16: per-user queries are never shared; shared handlers see a neutral ctx", async () => {
+  let mineCalls = 0;
+  let rev = 0;
+  const server = createRestlessServer({
+    auth: (token) => (token === "alice" ? { id: "alice" } : token === "bob" ? { id: "bob" } : null),
+  });
+  server.live("mine", (_args, ctx) => {
+    mineCalls++;
+    return { user: (ctx.user as { id: string }).id, rev };
+  });
+  server.live("who", (_args, ctx) => ({ user: ctx.user === null ? "neutral" : "leaked" }), { shared: true });
+  await withServer(server, async (url) => {
+    const alice = new Raw(url);
+    await alice.open();
+    await alice.hello({ token: "alice" });
+    const bob = new Raw(url);
+    await bob.open();
+    await bob.hello({ token: "bob" });
+    alice.send({ type: "subscribe", id: "m", query: "mine", args: {} });
+    bob.send({ type: "subscribe", id: "m", query: "mine", args: {} });
+    alice.send({ type: "subscribe", id: "w", query: "who", args: {} });
+    const aliceSnap = await alice.waitFor((f) => f.type === "snapshot" && f.id === "m");
+    const bobSnap = await bob.waitFor((f) => f.type === "snapshot" && f.id === "m");
+    assert.deepStrictEqual(aliceSnap.type === "snapshot" && aliceSnap.data, { user: "alice", rev: 0 });
+    assert.deepStrictEqual(bobSnap.type === "snapshot" && bobSnap.data, { user: "bob", rev: 0 });
+    const whoSnap = await alice.waitFor((f) => f.type === "snapshot" && f.id === "w");
+    // Subscribe snapshots still evaluate per subscription with the
+    // subscriber's own ctx (authorize needs it, and the snapshot
+    // goes only to that subscriber). Sharing applies to publish
+    // passes — so the publish below must compute with a neutral ctx.
+    assert.deepStrictEqual(
+      whoSnap.type === "snapshot" && whoSnap.data,
+      { user: "leaked" },
+      "subscribe snapshot uses the subscriber's ctx (unchanged)",
+    );
+    await server.publish("who");
+    const whoDiff = await alice.waitFor((f) => f.type === "diff" && f.id === "w", "who diff");
+    let whoData: unknown = whoSnap.type === "snapshot" ? whoSnap.data : null;
+    if (whoDiff.type === "diff") whoData = applyPatch(whoData, whoDiff.patch);
+    assert.deepStrictEqual(
+      whoData,
+      { user: "neutral" },
+      "shared publish pass never runs the handler with a subscriber's user",
+    );
+    mineCalls = 0;
+    rev = 1;
+    await server.publish("mine");
+    await alice.waitFor((f) => f.type === "diff" && f.id === "m", "alice diff");
+    await bob.waitFor((f) => f.type === "diff" && f.id === "m", "bob diff");
+    assert.strictEqual(mineCalls, 2, "unshared query recomputes per subscriber");
+    alice.close();
+    bob.close();
+  });
+});
+
+test("item16: shared queries run once per args variant, not once per query", async () => {
+  let calls = 0;
+  let rev = 0;
+  const seenArgs: unknown[] = [];
+  const server = createRestlessServer();
+  server.live("board", (args) => { calls++; seenArgs.push(args); return { rev }; }, { shared: true });
+  await withServer(server, async (url) => {
+    const a = new Raw(url);
+    await a.open();
+    await a.hello();
+    const b = new Raw(url);
+    await b.open();
+    await b.hello();
+    a.send({ type: "subscribe", id: "s1", query: "board", args: { room: 1 } });
+    a.send({ type: "subscribe", id: "s2", query: "board", args: { room: 2 } });
+    b.send({ type: "subscribe", id: "s1", query: "board", args: { room: 1 } });
+    await a.waitFor((f) => f.type === "snapshot" && f.id === "s2");
+    await b.waitFor((f) => f.type === "snapshot");
+    calls = 0;
+    seenArgs.length = 0;
+    rev = 1;
+    await server.publish("board");
+    await waitForFrameCount([a, b], "diff", 3);
+    assert.strictEqual(calls, 2, "one run per args variant");
+    assert.deepStrictEqual(seenArgs, [{ room: 1 }, { room: 2 }]);
+    calls = 0;
+    seenArgs.length = 0;
+    rev = 2;
+    await server.publish("board", { room: 2 });
+    await waitForFrameCount([a, b], "diff", 4);
+    assert.strictEqual(calls, 1, "targeted publish runs only the matching variant");
+    assert.deepStrictEqual(seenArgs, [{ room: 2 }]);
+    a.close();
+    b.close();
   });
 });
