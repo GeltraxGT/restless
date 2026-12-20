@@ -1,0 +1,42 @@
+{
+  "generatedAt": "2026-12-20T12:08:46.176Z",
+  "node": "v24.22.1",
+  "method": {
+    "item15": "500 raw ws clients, hello capabilities {compression:\"zlib\"}, simultaneous subscribe to a 200 KB live query; monitorEventLoopDelay(resolution 10ms) across the burst; wire bytes counted from ws message lengths; snapshot payloads inflated and deep-compared.",
+    "item16": "1000 subscriptions (200 sessions x 5) to one query+args; handler-call count and publish() wall time for { shared: true } vs the same query unshared (unshared = pre-fix behaviour).",
+    "limits": [
+      "Single run per cell; small differences are noise.",
+      "Loopback only; no shaped link.",
+      "Clients and server share one process/CPU pool."
+    ]
+  },
+  "item15": {
+    "subscribers": 500,
+    "snapshotBytes": 202739,
+    "eventLoopDelayMs": {
+      "meanMs": 31667,
+      "p95Ms": 31675.38,
+      "maxMs": 31675.38
+    },
+    "wallMsUntilAllSnapshots": 44303,
+    "wireBytes": 11724252,
+    "wireBytesPerSubscriber": 23449,
+    "snapshotsReceived": 500,
+    "snapshotsCorrect": 500,
+    "seqOrdered": true,
+    "compressionStats": "n/a (pre-fix build)"
+  },
+  "item16": {
+    "subscriptions": 1000,
+    "sessions": 200,
+    "shared": {
+      "handlerCallsPerPublish": 1000,
+      "publishMs": 100
+    },
+    "unshared": {
+      "handlerCallsPerPublish": 1000,
+      "publishMs": 94
+    },
+    "allSubscribersConverged": true
+  }
+}

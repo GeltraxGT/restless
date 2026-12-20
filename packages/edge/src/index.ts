@@ -31,7 +31,19 @@
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
+import {
+  brotliCompress as brotliCompressCb,
+  constants as zlibConstants,
+  gzip as gzipCb,
+} from 'node:zlib';
+import { promisify } from 'node:util';
+
+/** Async zlib (FIX.md item 15): chunk compression runs on the libuv
+ * threadpool, never on the event loop. Compressed bytes are cached
+ * per (chunk hash, encoding) in `variantCache` below, so identical
+ * payloads compress once. */
+const brotliCompressAsync = promisify(brotliCompressCb);
+const gzipAsync = promisify(gzipCb);
 
 /**
  * Patch operations carried by diff chunks. Structurally identical to the
@@ -280,12 +292,12 @@ export function negotiateContentEncoding(
   return qualityOf('identity') > 0 ? 'identity' : null;
 }
 
-function compressChunk(encoding: 'br' | 'gzip', payload: string): Buffer {
+async function compressChunk(encoding: 'br' | 'gzip', payload: string): Promise<Buffer> {
   return encoding === 'br'
-    ? brotliCompressSync(payload, {
+    ? brotliCompressAsync(payload, {
         params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
       })
-    : gzipSync(payload, { level: 6 });
+    : gzipAsync(payload, { level: 6 });
 }
 
 function etagMatches(ifNoneMatch: string, etag: string): boolean {
@@ -554,11 +566,11 @@ export function createEdge(options: EdgeOptions): Edge {
         // compared against the *selected* encoding's tag — a client
         // whose Accept-Encoding changed gets a fresh 200, never a 304
         // for bytes it did not ask for.
-        const serveChunk = (
+        const serveChunk = async (
           signed: SignedChunk,
           chunkCacheControl: string,
           extraHeaders: Record<string, string> = {},
-        ) => {
+        ): Promise<void> => {
           const identity = JSON.stringify(signed);
           const identityBytes = Buffer.byteLength(identity);
           let encoding = negotiateContentEncoding(req.headers['accept-encoding']);
@@ -586,7 +598,10 @@ export function createEdge(options: EdgeOptions): Edge {
               variantCache.delete(cacheKey); // LRU touch
               variantCache.set(cacheKey, compressed);
             } else {
-              compressed = compressChunk(encoding, identity);
+              // Async zlib (FIX.md item 15); the variantCache below
+              // keeps the compressed bytes per (chunk hash, encoding),
+              // so a repeat request for the same chunk compresses once.
+              compressed = await compressChunk(encoding, identity);
               variantCache.set(cacheKey, compressed);
               while (variantCache.size > VARIANT_CACHE_MAX) {
                 const oldest = variantCache.keys().next().value;
@@ -672,6 +687,16 @@ export function createEdge(options: EdgeOptions): Edge {
           // want to pin this exact generation.
           serveChunk(result.signed, latestCacheControl, {
             'Content-Location': result.url,
+          }).catch((e) => {
+            // Compression is the only await in serveChunk; on failure
+            // nothing has been sent yet, so a 500 is still safe.
+            if (!res.headersSent) {
+              try {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'internal', message: 'compression failed' }));
+              } catch { /* socket already gone */ }
+            }
+            void e;
           });
           return;
         }
@@ -704,7 +729,15 @@ export function createEdge(options: EdgeOptions): Edge {
           );
           return;
         }
-        serveChunk(signed, cacheControl);
+        serveChunk(signed, cacheControl).catch((e) => {
+          if (!res.headersSent) {
+            try {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'internal', message: 'compression failed' }));
+            } catch { /* socket already gone */ }
+          }
+          void e;
+        });
       };
     },
   };

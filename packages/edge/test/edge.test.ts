@@ -527,3 +527,25 @@ test('latest pointer compresses too; small chunks and disabled threshold stay id
     },
   );
 });
+
+test('item15: concurrent identical chunk requests get byte-identical compressed bodies', async () => {
+  await withEdgeServer({ secret: SECRET }, async (base, edge) => {
+    const pub = edge.publish('board', { room: 'lobby' }, bigBoard, { seq: 1 });
+    const url = `${base}${pub.url}`;
+    // 20 concurrent br requests: async compression + the per-variant
+    // cache must serve identical bytes to all of them, in any order.
+    const results = await Promise.all(
+      Array.from({ length: 20 }, () => rawGet(url, { 'accept-encoding': 'br' })),
+    );
+    for (const res of results) {
+      assert.equal(res.status, 200);
+      assert.equal(res.headers['content-encoding'], 'br');
+      assert.equal(res.headers.etag, `"${pub.hash}-br"`);
+    }
+    const first = results[0].body;
+    for (const res of results.slice(1)) {
+      assert.ok(res.body.equals(first), 'identical compressed bytes for identical chunk');
+    }
+    assert.equal(brotliDecompressSync(first).toString(), JSON.stringify(pub.signed));
+  });
+});
