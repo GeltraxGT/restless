@@ -172,6 +172,10 @@
           "pattern": "^[a-z0-9][a-z0-9-]*$",
           "type": "string"
         },
+        "serverOptions": {
+          "description": "Options passed to createRestlessServer for this vector's fixture (reference fixture only; ignored with --url).",
+          "type": "object"
+        },
         "spec": {
           "type": "string"
         },

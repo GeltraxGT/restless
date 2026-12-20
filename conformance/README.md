@@ -48,10 +48,23 @@ must provide the same thing for the vectors to apply.
   - `counter` → `{ count, items }`, initially `{ count: 0, items: [] }`
   - `whoami` → `{ user: <authenticated user id> }`
   - `secret` → `{ value: 42 }`, `authorize`: admin role only
+  - `guarded` → `{ value: 42 }`, `authorize` always throws a plain
+    `Error` (the wire must see `forbidden` / `not allowed` + `errorId`)
+  - `boomQuery` → always throws a plain `Error` (the wire must see
+    `internal` / `internal error` + `errorId`)
 - **Actions:**
   - `increment` with args `{ by? }` (default 1): `count += by`,
     appends `"item-<count>"` to `items`, returns `{ count }`
   - `fail`: always fails with error code `conflict`
+  - `boom`: always throws a plain `Error` (the wire must see
+    `internal` / `internal error` + `errorId`)
+
+A vector may also set `"serverOptions"` — an object passed to
+`createRestlessServer` for that vector's fixture (reference fixture
+only; ignored with `--url`). It exists so limit vectors can use
+small, deterministic caps (e.g. `{"rateLimit": {"actionsPerSec": 1,
+"burst": 2}}`, `{"helloTimeoutMs": 200}`) instead of depending on
+the defaults.
 
 ## Vector format
 
