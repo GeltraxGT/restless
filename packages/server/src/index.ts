@@ -61,8 +61,14 @@
  */
 
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
-import { randomUUID, timingSafeEqual } from "node:crypto";
-import { brotliCompressSync, constants as zlibConstants, deflateSync, gzipSync } from "node:zlib";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  brotliCompress as brotliCompressCb,
+  constants as zlibConstants,
+  deflate as deflateCb,
+  gzip as gzipCb,
+} from "node:zlib";
+import { promisify } from "node:util";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   PROTOCOL_VERSION,
@@ -81,6 +87,7 @@ import {
   type DiffFrame,
   type ErrorFrame,
   type NegotiatedCapabilities,
+  type PatchOp,
   type PiggybackSubscription,
   type ServerFrame,
   type SnapshotFrame,
@@ -89,6 +96,12 @@ import {
 
 export { RestlessError } from "@geltraxgt/restless-protocol";
 export type { RestlessErrorCode } from "@geltraxgt/restless-protocol";
+
+/** Async zlib (FIX.md item 15): compression runs on the libuv
+ * threadpool, never on the event loop. */
+const deflateAsync = promisify(deflateCb);
+const brotliCompressAsync = promisify(brotliCompressCb);
+const gzipAsync = promisify(gzipCb);
 export {
   MemoryIdempotencyStore,
   MemoryPubSub,
@@ -176,6 +189,19 @@ export interface HandlerOptions {
    * subscriber arrives, e.g. `[{}]` or `[{ board: 1 }, { board: 2 }]`.
    * Variants are also learned from subscriptions and publishEdge(). */
   publicArgs?: unknown[];
+  /**
+   * Shared live query (FIX.md item 16): one handler run per
+   * (query, canonical args) per publish pass, reused for all
+   * subscribers, and subscribers with identical lastSent share one
+   * diff computation. Only set this when the value is identical for
+   * every viewer: the handler runs once per pass with a neutral ctx
+   * (`{ user: null, sessionId: "shared" }`), never with one
+   * subscriber's user — a handler that reads ctx.user here would
+   * leak that user's data to everyone else. Default false: without
+   * it, every subscription is recomputed (and diffed) on its own,
+   * exactly as before. Never mark per-user data shared.
+   */
+  shared?: boolean;
   /** Human description, surfaced by registry() / bridge OpenAPI generation. */
   description?: string;
   /** JSON Schema for args (opaque here; used by bridge OpenAPI generation). */
@@ -218,6 +244,25 @@ export interface RegistryEntryInfo {
   description?: string;
   inputSchema?: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
+}
+
+/** Counters for the async-compression path (FIX.md item 15). */
+export interface CompressionStats {
+  /** WebSocket payloads actually compressed (cache misses). */
+  wsCompressions: number;
+  /** WebSocket payloads served from the compressed-payload cache. */
+  wsCacheHits: number;
+  /** Large frames sent uncompressed because the session's
+   * compression queue was already at maxPendingCompressions. */
+  wsUncompressedDueToBacklog: number;
+  /** HTTP bootstrap payloads actually compressed (cache misses). */
+  httpCompressions: number;
+  /** HTTP bootstrap payloads served from the cache. */
+  httpCacheHits: number;
+  /** Entries currently in the compressed-payload cache. */
+  cacheEntries: number;
+  /** Compressed bytes currently held in the cache. */
+  cacheBytes: number;
 }
 
 export interface DebugOptions {
@@ -295,6 +340,21 @@ export interface RestlessServerOptions {
    * threshold for HTTP bootstrap responses.
    */
   compressionThresholdBytes?: number;
+  /**
+   * Compressed-payload cache (FIX.md item 15): identical payloads
+   * are compressed once and reused (per encoding). Bounded LRU.
+   * Default 64 entries.
+   */
+  compressionCacheMaxEntries?: number;
+  /** Cap on the compressed-payload cache above, in bytes. Default 16 MiB. */
+  compressionCacheMaxBytes?: number;
+  /**
+   * When this many compressions are already queued for one session,
+   * further large frames go out uncompressed instead of queueing
+   * behind the threadpool (FIX.md item 15). Default 8. 0 disables
+   * compression for that session's queued sends.
+   */
+  maxPendingCompressions?: number;
   /**
    * Replace a diff with a snapshot when the diff frame is at least
    * this fraction of the snapshot frame's size (negotiated
@@ -439,6 +499,14 @@ interface Subscription {
   pendingSince: number;
   /** Serialises recomputes so a slow live fn can't deliver stale diffs. */
   chain: Promise<void>;
+  /**
+   * Diff shared with other subscribers of a `{ shared: true }`
+   * query (FIX.md item 16): computed once for a group whose
+   * lastSent was identical. Valid only while `lastSent` still
+   * deep-equals `base` and `latest` is still `target` — buildSubFrame
+   * checks both and recomputes the diff when either moved.
+   */
+  sharedPatch?: { base: unknown; target: unknown; patch: PatchOp[] };
 }
 
 type BatchEntry =
@@ -469,12 +537,22 @@ interface Session {
   rateBurstUntil: number;
   /** When the socket last disconnected (ms epoch); null while connected. */
   disconnectedAt: number | null;
+  /**
+   * Serialises outbound socket writes (FIX.md item 15): every
+   * frame for this session goes through this chain in call order,
+   * so async compression can never reorder `seq`. A task that
+   * throws never breaks the chain.
+   */
+  sendChain: Promise<void>;
+  /** Compressions currently queued on this session's send chain. */
+  compressPending: number;
 }
 
 interface Handler {
   fn: (args: unknown, ctx: HandlerContext) => unknown;
   authorize?: AuthorizeFn;
   public?: boolean;
+  shared?: boolean;
   description?: string;
   inputSchema?: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
@@ -504,6 +582,14 @@ function variantKey(query: string, args: unknown): string {
     return `{${keys.map((k) => `${JSON.stringify(k)}:${encode((v as Record<string, unknown>)[k])}`).join(",")}}`;
   };
   return `${query}\n${encode(args ?? {})}`;
+}
+
+/** One `{ shared: true }` query+args variant in a publish pass. */
+interface SharedGroup {
+  handler: Handler;
+  query: string;
+  args: unknown;
+  targets: { session: Session; sub: Subscription }[];
 }
 
 interface IdempotencyEntry {
@@ -542,6 +628,24 @@ export class RestlessServer {
   private readonly maxBatchFrames: number;
   private readonly maxBatchBytes: number;
   private readonly compressionThresholdBytes: number;
+  private readonly compressionCacheMaxEntries: number;
+  private readonly compressionCacheMaxBytes: number;
+  private readonly maxPendingCompressions: number;
+  /**
+   * Compressed-payload cache (FIX.md item 15): sha256(encoding +
+   * payload text) -> compressed bytes. Bounded LRU; an entry is
+   * only reused for a byte-identical payload, so a cached entry
+   * can never decompress to the wrong frame.
+   */
+  private compressionCache = new Map<string, { bytes: Buffer }>();
+  private compressionCacheBytes = 0;
+  private compressionStatsData = {
+    wsCompressions: 0,
+    wsCacheHits: 0,
+    wsUncompressedDueToBacklog: 0,
+    httpCompressions: 0,
+    httpCacheHits: 0,
+  };
   private readonly bulkSnapshotRatio: number;
   private readonly bulkSnapshotMinBytes: number;
   private readonly bootstrapPath: string;
@@ -595,6 +699,9 @@ export class RestlessServer {
     this.maxBatchFrames = Math.max(1, options.maxBatchFrames ?? 100);
     this.maxBatchBytes = Math.max(1, options.maxBatchBytes ?? 256 * 1024);
     this.compressionThresholdBytes = options.compressionThresholdBytes ?? 1024;
+    this.compressionCacheMaxEntries = Math.max(0, options.compressionCacheMaxEntries ?? 64);
+    this.compressionCacheMaxBytes = Math.max(0, options.compressionCacheMaxBytes ?? 16 * 1024 * 1024);
+    this.maxPendingCompressions = Math.max(0, options.maxPendingCompressions ?? 8);
     this.bulkSnapshotRatio = options.bulkSnapshotRatio ?? 0.85;
     this.bulkSnapshotMinBytes = options.bulkSnapshotMinBytes ?? 512;
     this.bootstrapPath = options.bootstrapPath ?? `${this.defaultPath}/bootstrap`;
@@ -692,6 +799,15 @@ export class RestlessServer {
         ? { compressionThresholdBytes: this.compressionThresholdBytes }
         : {}),
       ...(bulkEnabled ? { bulkSnapshotRatio: this.bulkSnapshotRatio } : {}),
+    };
+  }
+
+  /** Compression counters (FIX.md item 15); a copy, safe to read any time. */
+  compressionStats(): CompressionStats {
+    return {
+      ...this.compressionStatsData,
+      cacheEntries: this.compressionCache.size,
+      cacheBytes: this.compressionCacheBytes,
     };
   }
 
@@ -890,6 +1006,7 @@ export class RestlessServer {
       fn: fn as Handler["fn"],
       authorize: opts.authorize,
       public: opts.public === true,
+      shared: opts.shared === true,
       description: opts.description,
       inputSchema: opts.inputSchema,
       outputSchema: opts.outputSchema,
@@ -1120,12 +1237,31 @@ export class RestlessServer {
   /** Recompute only this node's subscriptions (no fan-out). */
   private async publishLocal(query?: string, args?: unknown): Promise<void> {
     const jobs: Promise<void>[] = [];
+    // Shared live queries (FIX.md item 16): group subscriptions of
+    // a `{ shared: true }` query by canonical args. One handler run
+    // per group per publish pass, reused for every subscriber in it.
+    // Non-shared subscriptions recompute exactly as before.
+    const sharedGroups = new Map<string, SharedGroup>();
     for (const session of this.sessions.values()) {
       for (const sub of session.subscriptions.values()) {
         if (query !== undefined && sub.query !== query) continue;
         if (args !== undefined && !deepEqual(sub.args, args)) continue;
-        jobs.push(this.recompute(session, sub));
+        const handler = this.liveHandlers.get(sub.query);
+        if (handler?.shared) {
+          const key = variantKey(sub.query, sub.args);
+          let group = sharedGroups.get(key);
+          if (!group) {
+            group = { handler, query: sub.query, args: clone(sub.args), targets: [] };
+            sharedGroups.set(key, group);
+          }
+          group.targets.push({ session, sub });
+        } else {
+          jobs.push(this.recompute(session, sub));
+        }
       }
+    }
+    for (const group of sharedGroups.values()) {
+      jobs.push(this.recomputeSharedGroup(group));
     }
     // Edge auto-publish (fix 4): known public variants refresh even
     // with zero subscribers, so the CDN copy never goes stale behind
@@ -1274,6 +1410,71 @@ export class RestlessServer {
       .catch((e) => this.storeError(e, "pubsub.recompute"));
   }
 
+  /**
+   * Shared recompute (FIX.md item 16): run one `{ shared: true }`
+   * handler once for the whole (query, args) group, then fan the
+   * result out to every subscriber through each subscription's own
+   * chain, so per-subscription ordering is preserved. Subscribers
+   * whose lastSent was identical at group time share one diff
+   * computation (see applyShared); a patch whose base moved under
+   * us is detected in buildSubFrame and recomputed there.
+   */
+  private async recomputeSharedGroup(group: SharedGroup): Promise<void> {
+    let data: unknown;
+    try {
+      // Viewer-independent by construction: the handler runs once
+      // with a neutral ctx, never with one subscriber's user.
+      // authorize is unchanged — it ran per subscription at
+      // subscribe time, as for non-shared queries.
+      data = clone(
+        (await group.handler.fn(clone(group.args), { user: null, sessionId: "shared" })) ?? null,
+      );
+    } catch {
+      // Same as recomputeNow: a failing live query keeps its last
+      // state; the next publish or action retries.
+      return;
+    }
+    // Group targets by canonical lastSent so identical replicas
+    // share one diff() call. First-time subscribers get snapshots,
+    // not diffs, so they need no patch.
+    const patchByLastSent = new Map<string, { base: unknown; target: unknown; patch: PatchOp[] }>();
+    const applyJobs: Promise<void>[] = [];
+    for (const { session, sub } of group.targets) {
+      let sharedPatch: { base: unknown; target: unknown; patch: PatchOp[] } | undefined;
+      if (sub.hasSent) {
+        const key = JSON.stringify(sub.lastSent ?? null);
+        let entry = patchByLastSent.get(key);
+        if (!entry) {
+          entry = { base: clone(sub.lastSent), target: data, patch: diff(clone(sub.lastSent), data) };
+          patchByLastSent.set(key, entry);
+        }
+        sharedPatch = entry;
+      }
+      applyJobs.push(this.applyShared(session, sub, data, sharedPatch));
+    }
+    await Promise.all(applyJobs);
+  }
+
+  /** Fan one shared result out to a single subscription, in chain order. */
+  private applyShared(
+    session: Session,
+    sub: Subscription,
+    data: unknown,
+    sharedPatch: { base: unknown; target: unknown; patch: PatchOp[] } | undefined,
+  ): Promise<void> {
+    sub.chain = sub.chain.then(() => {
+      if (session.subscriptions.get(sub.id) !== sub) return;
+      sub.latest = data;
+      sub.hasLatest = true;
+      // The shared patch rides on the sub; buildSubFrame consumes
+      // it only when lastSent still equals its base and latest is
+      // still its target, and recomputes the diff otherwise.
+      if (sharedPatch) sub.sharedPatch = sharedPatch;
+      this.deliverDiff(session, sub);
+    });
+    return sub.chain;
+  }
+
   private recompute(session: Session, sub: Subscription): Promise<void> {
     sub.chain = sub.chain.then(() => this.recomputeNow(session, sub));
     return sub.chain;
@@ -1359,7 +1560,23 @@ export class RestlessServer {
         args: clone(sub.args), data: clone(target), seq: 0,
       };
     } else {
-      const patch = diff(sub.lastSent, target);
+      // A shared patch (FIX.md item 16) is valid only while this
+      // subscription's lastSent still equals the base it was
+      // computed from and latest is still its target. Anything
+      // else — a newer recompute landed first, or a re-subscribe
+      // replaced the state — drops it and diffs fresh, so a stale
+      // patch can never corrupt the client replica.
+      let patch: PatchOp[] | undefined;
+      if (
+        sub.sharedPatch &&
+        sub.hasLatest &&
+        sub.latest === sub.sharedPatch.target &&
+        deepEqual(sub.lastSent, sub.sharedPatch.base)
+      ) {
+        patch = sub.sharedPatch.patch;
+      }
+      sub.sharedPatch = undefined;
+      patch ??= diff(sub.lastSent, target);
       const diffFrame: DiffFrame = { type: "diff", id: sub.id, seq: 0, patch };
       frame = diffFrame;
       if (session.negotiated?.bulkSnapshot) {
@@ -1593,7 +1810,7 @@ export class RestlessServer {
             "access-control-allow-headers": "authorization, content-type",
             "access-control-allow-methods": "POST, OPTIONS",
           };
-    const sendJson = (status: number, body: unknown): void => {
+    const sendJson = async (status: number, body: unknown): Promise<void> => {
       const text = JSON.stringify(body);
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -1620,12 +1837,9 @@ export class RestlessServer {
         this.compressionThresholdBytes >= 0 &&
         Buffer.byteLength(text) >= this.compressionThresholdBytes
       ) {
-        const compressed =
-          encoding === "br"
-            ? brotliCompressSync(text, {
-                params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
-              })
-            : gzipSync(text, { level: 6 });
+        // Async zlib (FIX.md item 15) + the shared compressed-payload
+        // cache: identical bootstrap responses compress once.
+        const { bytes: compressed } = await this.compressCached(text, encoding, "http");
         if (compressed.length < Buffer.byteLength(text)) {
           res.writeHead(status, {
             ...headers,
@@ -1646,7 +1860,7 @@ export class RestlessServer {
       return true;
     }
     if (req.method !== "POST") {
-      sendJson(405, { error: { code: "bad_request", message: "bootstrap requires POST" } });
+      await sendJson(405, { error: { code: "bad_request", message: "bootstrap requires POST" } });
       return true;
     }
 
@@ -1664,18 +1878,18 @@ export class RestlessServer {
     }
     const raw = Buffer.concat(chunks).toString("utf8");
     if (tooBig) {
-      sendJson(413, { error: { code: "bad_request", message: "bootstrap body too large" } });
+      await sendJson(413, { error: { code: "bad_request", message: "bootstrap body too large" } });
       return true;
     }
     let body: { token?: unknown; subscriptions?: unknown };
     try {
       body = JSON.parse(raw || "{}") as typeof body;
     } catch {
-      sendJson(400, { error: { code: "bad_request", message: "bootstrap body must be JSON" } });
+      await sendJson(400, { error: { code: "bad_request", message: "bootstrap body must be JSON" } });
       return true;
     }
     if (!Array.isArray(body.subscriptions)) {
-      sendJson(400, { error: { code: "bad_request", message: "bootstrap needs subscriptions[]" } });
+      await sendJson(400, { error: { code: "bad_request", message: "bootstrap needs subscriptions[]" } });
       return true;
     }
     const bearer = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization ?? ""))?.[1];
@@ -1689,7 +1903,7 @@ export class RestlessServer {
         user = null;
       }
       if (user === null || user === undefined || user === false) {
-        sendJson(401, { error: { code: "unauthorized", message: "invalid or missing token" } });
+        await sendJson(401, { error: { code: "unauthorized", message: "invalid or missing token" } });
         return true;
       }
     }
@@ -1728,7 +1942,7 @@ export class RestlessServer {
         response.errors.push(this.toErrorFrame(sub.id, e, { user, sessionId: "bootstrap" }));
       }
     }
-    sendJson(200, response);
+    await sendJson(200, response);
     return true;
   }
 
@@ -1977,6 +2191,8 @@ export class RestlessServer {
         rateLastRefill: Date.now(),
         rateBurstUntil: 0,
         disconnectedAt: null,
+        sendChain: Promise.resolve(),
+        compressPending: 0,
       };
       this.sessions.set(session.id, session);
       this.sessionsByToken.set(session.resumeToken, session);
@@ -2216,6 +2432,8 @@ export class RestlessServer {
       rateLastRefill: Date.now(),
       rateBurstUntil: 0,
       disconnectedAt: null,
+      sendChain: Promise.resolve(),
+      compressPending: 0,
     };
   }
 
@@ -2525,18 +2743,107 @@ export class RestlessServer {
       return;
     }
     this.recordFrame("out", frame, session.id);
-    const socket = session.socket;
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(frame));
-    }
+    // Errors/pongs join the same per-session chain as data frames,
+    // so they can never overtake a still-compressing frame.
+    this.enqueueSend(session, () => this.sendText(session, JSON.stringify(frame)));
     // Disconnected: data frames are already in the ring buffer for
     // resume replay; error/pong are simply dropped.
+  }
+
+  /**
+   * Append a wire write to the session's send chain (FIX.md item
+   * 15). Tasks run in call order, so `seq` order on the wire is
+   * unchanged however long a compression takes, and a task that
+   * throws never breaks later sends.
+   */
+  private enqueueSend(session: Session, task: () => Promise<void> | void): void {
+    const run = async (): Promise<void> => {
+      try {
+        await task();
+      } catch {
+        // A failed write (closed socket, zlib error) must not break
+        // the chain or the publish that queued it.
+      }
+    };
+    session.sendChain = session.sendChain.then(run, run);
+  }
+
+  /** The actual socket.write, guarded: the socket may have closed
+   *  or been replaced while the send waited in the chain. */
+  private sendText(session: Session, text: string): void {
+    const socket = session.socket;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      try {
+        socket.send(text);
+      } catch {
+        // ignore: a dead socket is handled by close/resume
+      }
+    }
+  }
+
+  /**
+   * Compress one payload with the async zlib APIs (threadpool, not
+   * the event loop), reusing the cached bytes for a byte-identical
+   * payload. The cache key is a hash of the encoding + the exact
+   * text, so a hit always decompresses to the same frame. Bounded
+   * LRU: entries over the budget are never stored, oldest entries
+   * are evicted first.
+   */
+  private async compressCached(
+    text: string,
+    encoding: "zlib" | "br" | "gzip",
+    kind: "ws" | "http",
+  ): Promise<{ bytes: Buffer; hit: boolean }> {
+    const key = createHash("sha256")
+      .update(encoding)
+      .update("\0")
+      .update(text, "utf8")
+      .digest("hex");
+    const cached = this.compressionCache.get(key);
+    if (cached) {
+      this.compressionCache.delete(key); // LRU touch
+      this.compressionCache.set(key, cached);
+      if (kind === "ws") this.compressionStatsData.wsCacheHits++;
+      else this.compressionStatsData.httpCacheHits++;
+      return { bytes: cached.bytes, hit: true };
+    }
+    let bytes: Buffer;
+    if (encoding === "zlib") bytes = await deflateAsync(text);
+    else if (encoding === "br") {
+      bytes = await brotliCompressAsync(text, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
+      });
+    } else {
+      bytes = await gzipAsync(text, { level: 6 });
+    }
+    if (kind === "ws") this.compressionStatsData.wsCompressions++;
+    else this.compressionStatsData.httpCompressions++;
+    if (bytes.length <= this.compressionCacheMaxBytes && this.compressionCacheMaxEntries > 0) {
+      while (
+        this.compressionCache.size >= this.compressionCacheMaxEntries ||
+        this.compressionCacheBytes + bytes.length > this.compressionCacheMaxBytes
+      ) {
+        const oldest = this.compressionCache.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        const evicted = this.compressionCache.get(oldest);
+        this.compressionCache.delete(oldest);
+        if (evicted) this.compressionCacheBytes -= evicted.bytes.length;
+      }
+      this.compressionCache.set(key, { bytes });
+      this.compressionCacheBytes += bytes.length;
+    }
+    return { bytes, hit: false };
   }
 
   /**
    * Send one data frame, zlib-compressing it into a `compressed`
    * frame when the session negotiated compression, the payload is
    * at/above the threshold, and the result is actually smaller.
+   * Compression runs on the libuv threadpool (FIX.md item 15) and
+   * the write is chained per session, so `seq` order is unchanged.
+   * When the session already has maxPendingCompressions queued,
+   * the frame goes out uncompressed rather than queueing behind
+   * the threadpool.
    */
   private sendPayload(session: Session, frame: ServerFrame): void {
     // Frame log sees the logical frame (batch as one entry with its
@@ -2550,19 +2857,34 @@ export class RestlessServer {
       Buffer.byteLength(text) >= this.compressionThresholdBytes &&
       "seq" in frame
     ) {
-      const compressed: CompressedFrame = {
-        type: "compressed",
-        seq: frame.seq,
-        encoding: "zlib",
-        data: encodeBase64(deflateSync(text)),
-      };
-      const compressedText = JSON.stringify(compressed);
-      if (compressedText.length < text.length) {
-        socket.send(compressedText);
+      if (session.compressPending >= this.maxPendingCompressions) {
+        this.compressionStatsData.wsUncompressedDueToBacklog++;
+        this.enqueueSend(session, () => this.sendText(session, text));
         return;
       }
+      session.compressPending++;
+      this.enqueueSend(session, async () => {
+        try {
+          const { bytes } = await this.compressCached(text, "zlib", "ws");
+          const compressed: CompressedFrame = {
+            type: "compressed",
+            seq: frame.seq,
+            encoding: "zlib",
+            data: encodeBase64(bytes),
+          };
+          const compressedText = JSON.stringify(compressed);
+          if (compressedText.length < text.length) {
+            this.sendText(session, compressedText);
+            return;
+          }
+          this.sendText(session, text);
+        } finally {
+          session.compressPending--;
+        }
+      });
+      return;
     }
-    socket.send(text);
+    this.enqueueSend(session, () => this.sendText(session, text));
   }
 
   private sendError(session: Session, id: string | undefined, e: unknown): void {

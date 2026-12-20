@@ -25,8 +25,8 @@ Each item lists: **problem → fix → new problems the fix causes (and how to h
 | 12 | Piggyback flag ignored (#40.5) | spec | **PR #49** (blessed) |
 | 13 | Outbox replays every stale action (no "latest wins") | network UX | **done — PR #50** |
 | 14 | Reconnect backoff has no jitter; ignores `online` | network UX | **done — PR #50** |
-| 15 | Sync compression blocks the event loop | scale | todo |
-| 16 | Live query recomputed per subscriber | scale | todo |
+| 15 | Sync compression blocks the event loop | scale | **done — PR (this branch)** |
+| 16 | Live query recomputed per subscriber | scale | **done — PR (this branch)** |
 | 17 | `welcome.rev` comment wrong (#40.10) | docs | **PR #49** |
 | 18 | Not published to npm (#29) | release | owner step |
 
